@@ -181,8 +181,22 @@ export class NotificationService {
       return { scheduledOutbox: false };
     }
 
-    // 1. Check user preferences before dispatching notifications
-    const prefs = await this.repo.getPreferences(params.recipientAccountId);
+    // 0b. Pre-check outbox idempotencyKey before creating Notification to prevent orphan records or E11000 tx aborts
+    if (typeof this.repo.findOutboxByIdempotencyKey === 'function') {
+      const existingOutbox = await this.repo.findOutboxByIdempotencyKey(
+        params.idempotencyKey,
+        session,
+      );
+      if (existingOutbox) {
+        return {
+          notificationId: existingOutbox.notificationId?.toString(),
+          scheduledOutbox: false,
+        };
+      }
+    }
+
+    // 1. Check user preferences (propagating active transaction session) before dispatching notifications
+    const prefs = await this.repo.getPreferences(params.recipientAccountId, session);
 
     let allowNotification = true;
     if (
@@ -194,7 +208,8 @@ export class NotificationService {
     } else if (
       params.notificationType === NOTIFICATION_TYPES.PAYMENT_CAPTURED ||
       params.notificationType === NOTIFICATION_TYPES.PAYMENT_FAILED ||
-      params.notificationType === NOTIFICATION_TYPES.PAYMENT_RECONCILIATION_REQUIRED
+      params.notificationType === NOTIFICATION_TYPES.PAYMENT_RECONCILIATION_REQUIRED ||
+      params.notificationType === NOTIFICATION_TYPES.PAYMENT_REFUNDED
     ) {
       allowNotification = prefs.paymentUpdates;
     } else if (

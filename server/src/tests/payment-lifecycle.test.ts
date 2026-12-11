@@ -4771,4 +4771,280 @@ describe('DAY 24 — Payment Integration, Payment Lifecycle & Webhook Security',
       testPaymentsRepo.settleRefundBalance = origSettle;
     }
   });
+
+  it('99. Session propagation to preference reads: publishEvent passes preference read and honors paymentUpdates opt-out', async () => {
+    const realNotifRepo = new NotificationRepository();
+    const realNotifService = new NotificationService(realNotifRepo);
+    await realNotifRepo.updatePreferences(touristId, { paymentUpdates: false });
+
+    const prefReads: string[] = [];
+    const origGetPrefs = realNotifRepo.getPreferences.bind(realNotifRepo);
+    realNotifRepo.getPreferences = async (accountId, session) => {
+      prefReads.push(accountId.toString());
+      return origGetPrefs(accountId, session);
+    };
+
+    webhookService.setNotificationService(realNotifService);
+
+    try {
+      const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${bookingId}/payments`, {
+        token: touristToken,
+      });
+      const paymentId = initRes.body.data.payment.id;
+      const orderId = initRes.body.data.checkoutData.orderId;
+      const paymentProviderId = 'pay_pending_refund_pref_99';
+
+      const validSignature = crypto
+        .createHmac('sha256', testKeySecret)
+        .update(`${orderId}|${paymentProviderId}`)
+        .digest('hex');
+
+      await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+        token: touristToken,
+        body: {
+          paymentId,
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentProviderId,
+          razorpay_signature: validSignature,
+        },
+      });
+
+      const refundRes = await dispatchRequest(app, 'POST', `/api/v1/admin/payments/${paymentId}/refund`, {
+        token: adminToken,
+        body: { amountPaise: 500000, reason: 'Preference session propagation test 99' },
+      });
+      const providerRefundId = refundRes.body.data.refundId;
+
+      const webhookBody = {
+        event: 'refund.processed',
+        payload: {
+          refund: {
+            entity: {
+              id: providerRefundId,
+              payment_id: paymentProviderId,
+              amount: 500000,
+              currency: 'INR',
+            },
+          },
+        },
+      };
+
+      const res = await dispatchWebhook(webhookBody, 'evt_pref_session_99');
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.data.status, 'PROCESSED');
+
+      assert.deepStrictEqual(prefReads, [touristId.toString()]);
+      assert.strictEqual(realNotifRepo.inMemoryNotifications.size, 0);
+      assert.strictEqual(realNotifRepo.inMemoryOutbox.size, 0);
+    } finally {
+      webhookService.setNotificationService(mockNotif);
+    }
+  });
+
+  it('100. In-transaction identity revalidation: TOCTOU mutation between pre-tx read and tx snapshot aborts cleanly with zero financial or audit mutations', async () => {
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${bookingId}/payments`, {
+      token: touristToken,
+    });
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const paymentProviderId = 'pay_pending_refund_toctou_100';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${paymentProviderId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentProviderId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    const refundRes = await dispatchRequest(app, 'POST', `/api/v1/admin/payments/${paymentId}/refund`, {
+      token: adminToken,
+      body: { amountPaise: 500000, reason: 'TOCTOU identity revalidation test 100' },
+    });
+    const providerRefundId = refundRes.body.data.refundId;
+    const refundId = refundRes.body.data.refund.id;
+
+    // Tamper with in-transaction payment snapshot on findPaymentById inside transaction
+    const origFindPayment = testPaymentsRepo.findPaymentById.bind(testPaymentsRepo);
+    let callIdx = 0;
+    testPaymentsRepo.findPaymentById = async (id, session) => {
+      callIdx++;
+      const p = await origFindPayment(id, session);
+      // Pre-tx locates payment via findPaymentByProviderPaymentId, so the first findPaymentById is inside tx
+      if (callIdx === 1 && p) {
+        return { ...p, providerPaymentId: 'pay_tampered_concurrent_toctou' };
+      }
+      return p;
+    };
+
+    const initialAuditCount = mockAudit.recordedLogs.length;
+
+    try {
+      const webhookBody = {
+        event: 'refund.processed',
+        payload: {
+          refund: {
+            entity: {
+              id: providerRefundId,
+              payment_id: paymentProviderId,
+              amount: 500000,
+              currency: 'INR',
+            },
+          },
+        },
+      };
+
+      const res = await dispatchWebhook(webhookBody, 'evt_toctou_100');
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.data.status, 'PAYMENT_MISMATCH');
+
+      // Zero financial, refund, or audit mutations
+      const storedPayment = testPaymentsRepo.inMemoryPayments.get(paymentId)!;
+      assert.strictEqual(storedPayment.pendingRefundPaise, 500000);
+      assert.strictEqual(storedPayment.cumulativeRefundedPaise || 0, 0);
+
+      const storedRefund = testRefundsRepo.inMemoryRefunds.get(refundId)!;
+      assert.strictEqual(storedRefund.status, REFUND_STATUSES.PENDING);
+      assert.strictEqual(mockAudit.recordedLogs.length, initialAuditCount);
+    } finally {
+      testPaymentsRepo.findPaymentById = origFindPayment;
+    }
+  });
+
+  it('101. PaymentsService synchronous refund settlement atomicity: DB failure rolls back refund status, balance, booking, and audit', async () => {
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${bookingId}/payments`, {
+      token: touristToken,
+    });
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const paymentProviderId = 'pay_sync_rollback_101';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${paymentProviderId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentProviderId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    const initialAuditCount = mockAudit.recordedLogs.length;
+
+    // Fail during settleRefundBalance inside synchronous processed refund transaction
+    const origSettle = testPaymentsRepo.settleRefundBalance.bind(testPaymentsRepo);
+    testPaymentsRepo.settleRefundBalance = async () => {
+      throw new InternalServerError('Simulated DB settlement failure during sync refund 101', 'DB_ERROR');
+    };
+
+    try {
+      const res = await dispatchRequest(app, 'POST', `/api/v1/admin/payments/${paymentId}/refund`, {
+        token: adminToken,
+        body: { amountPaise: 1500000, reason: 'Sync refund rollback test 101' },
+      });
+
+      assert.strictEqual(res.status, 500);
+
+      // Refund record remains PROCESSING (rolled back from PROCESSED), balance remains reserved in pendingRefundPaise
+      const refunds = Array.from(testRefundsRepo.inMemoryRefunds.values()).filter(
+        (r) => r.paymentId.toString() === paymentId,
+      );
+      assert.strictEqual(refunds.length, 1);
+      assert.strictEqual(refunds[0].status, REFUND_STATUSES.PROCESSING);
+
+      const storedPayment = testPaymentsRepo.inMemoryPayments.get(paymentId)!;
+      assert.strictEqual(storedPayment.pendingRefundPaise, 1500000);
+      assert.strictEqual(storedPayment.cumulativeRefundedPaise || 0, 0);
+
+      // Booking stays CONFIRMED, audit rolled back to pre-failure state
+      const storedBooking = testBookingsRepo.inMemoryBookings.get(bookingId.toString())!;
+      assert.strictEqual(storedBooking.status, BOOKING_STATUSES.CONFIRMED);
+      assert.strictEqual(mockAudit.recordedLogs.length, initialAuditCount);
+    } finally {
+      testPaymentsRepo.settleRefundBalance = origSettle;
+    }
+  });
+
+  it('102. In-memory UnknownTransactionCommitResult simulation retries commit loop without re-executing business logic and survives duplicate webhook', async () => {
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${bookingId}/payments`, {
+      token: touristToken,
+    });
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const paymentProviderId = 'pay_pending_refund_commit_102';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${paymentProviderId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: paymentProviderId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    const refundRes = await dispatchRequest(app, 'POST', `/api/v1/admin/payments/${paymentId}/refund`, {
+      token: adminToken,
+      body: { amountPaise: 500000, reason: 'In-memory commit retry loop test 102' },
+    });
+    const providerRefundId = refundRes.body.data.refundId;
+
+    let settleCount = 0;
+    const origSettle = testPaymentsRepo.settleRefundBalance.bind(testPaymentsRepo);
+    testPaymentsRepo.settleRefundBalance = async (...args: any[]) => {
+      settleCount++;
+      return origSettle(...(args as [any, any, any, any, any]));
+    };
+
+    const initialAuditCount = mockAudit.recordedLogs.length;
+    testPaymentsRepo.simulateUnknownCommitResultCount = 2;
+
+    try {
+      const webhookBody = {
+        event: 'refund.processed',
+        payload: {
+          refund: {
+            entity: {
+              id: providerRefundId,
+              payment_id: paymentProviderId,
+              amount: 500000,
+              currency: 'INR',
+            },
+          },
+        },
+      };
+
+      const res1 = await dispatchWebhook(webhookBody, 'evt_inmem_unknown_102_a');
+      assert.strictEqual(res1.status, 200);
+      assert.strictEqual(res1.body.data.status, 'PROCESSED');
+      assert.strictEqual(settleCount, 1);
+      assert.strictEqual(testPaymentsRepo.simulateUnknownCommitResultCount, 0);
+
+      // Duplicate webhook does not double settle or duplicate audit logs
+      const res2 = await dispatchWebhook(webhookBody, 'evt_inmem_unknown_102_b');
+      assert.strictEqual(res2.status, 200);
+      assert.strictEqual(res2.body.data.status, 'ALREADY_PROCESSED');
+      assert.strictEqual(settleCount, 1);
+      assert.strictEqual(mockAudit.recordedLogs.length, initialAuditCount + 1);
+    } finally {
+      testPaymentsRepo.settleRefundBalance = origSettle;
+    }
+  });
 });

@@ -1481,6 +1481,9 @@ export interface SendPushNotificationParams {
   title: string;
   body: string;
   data?: Record<string, string>;
+  idempotencyKey?: string;
+  notificationId?: string;
+  eventType?: string;
 }
 
 export interface PushDeliveryResult {

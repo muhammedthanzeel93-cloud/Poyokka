@@ -1,8 +1,10 @@
 import http from 'http';
 import { Application } from 'express';
+import { NOTIFICATION_RULES } from '@kerala-tourism/constants';
 import { env } from '../config/env';
 import { db } from '../config/database';
 import { bookingHoldExpiryService } from '../modules/bookings/booking-expiry.service';
+import { notificationDeliveryWorker } from '../modules/notifications/delivery/delivery.worker';
 
 export const startServer = async (app: Application): Promise<http.Server> => {
   // 1. Initial database connection must succeed BEFORE accepting requests
@@ -15,6 +17,14 @@ export const startServer = async (app: Application): Promise<http.Server> => {
     env.NODE_ENV === 'test' ? 5000 : 60000,
   );
   console.info('[Server] Background room inventory hold expiry worker started.');
+
+  // 2b. Start background notification outbox delivery worker
+  // Ensures committed outbox events are delivered durably even across crashes and transient failures
+  notificationDeliveryWorker.startPeriodicWorker(
+    env.NODE_ENV === 'test' ? 5000 : NOTIFICATION_RULES.WORKER_POLL_INTERVAL_MS,
+    { runImmediately: true },
+  );
+  console.info('[Server] Background notification outbox delivery worker started.');
 
   // 3. Create HTTP server and start listening
   const server = http.createServer(app);
@@ -32,10 +42,26 @@ export const startServer = async (app: Application): Promise<http.Server> => {
   const shutdown = async (signal: string) => {
     console.info(`[Server] Received ${signal}. Initiating graceful shutdown...`);
 
+    // Force exit after 10 seconds if connections or workers fail to drain
+    setTimeout(() => {
+      console.error('[Server] Forcing shutdown after 10s timeout.');
+      process.exit(1);
+    }, 10000).unref();
+
     // Stop background hold expiry worker
     if (holdExpiryTimer) {
       bookingHoldExpiryService.stopPeriodicWorker(holdExpiryTimer);
       console.info('[Server] Background hold expiry worker stopped.');
+    }
+
+    // Stop and drain background notification outbox delivery worker prior to DB disconnect
+    try {
+      await notificationDeliveryWorker.stopPeriodicWorker(
+        NOTIFICATION_RULES.SHUTDOWN_DRAIN_TIMEOUT_MS,
+      );
+      console.info('[Server] Background notification outbox delivery worker stopped.');
+    } catch (workerErr) {
+      console.error('[Server] Error while stopping notification delivery worker:', workerErr);
     }
 
     server.close(async () => {
@@ -48,12 +74,6 @@ export const startServer = async (app: Application): Promise<http.Server> => {
       console.info('[Server] Graceful shutdown complete.');
       process.exit(0);
     });
-
-    // Force exit after 10 seconds if connections fail to close
-    setTimeout(() => {
-      console.error('[Server] Forcing shutdown after 10s timeout.');
-      process.exit(1);
-    }, 10000).unref();
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));

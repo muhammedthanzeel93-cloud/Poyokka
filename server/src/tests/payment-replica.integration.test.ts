@@ -7,11 +7,14 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'crypto';
 import mongoose, { Types } from 'mongoose';
-import { MongoServerError } from 'mongodb';
+import { MongoNetworkError, MongoServerError } from 'mongodb';
 import {
   ACCOUNT_STATUSES,
   ACCOUNT_TYPES,
   BUSINESS_TYPES,
+  DEVICE_PLATFORMS,
+  NOTIFICATION_DELIVERY_STATUSES,
+  NOTIFICATION_TYPES,
   PROPERTY_STATUSES,
   ROOM_CATEGORIES,
   ROOM_PRICING_UNITS,
@@ -37,6 +40,8 @@ import {
   AuditLogModel,
   NotificationModel,
   NotificationOutboxModel,
+  NotificationPreferenceModel,
+  DeviceTokenModel,
 } from '../shared/models';
 import { RefundModel } from '../modules/payments/refund.model';
 import { InternalServerError } from '../shared/errors/AppError';
@@ -70,8 +75,13 @@ import { roomRepository } from '../modules/rooms/room.repository';
 import { bookingsRepository } from '../modules/bookings/bookings.repository';
 import { bookingsService } from '../modules/bookings/bookings.service';
 import { paymentsRepository } from '../modules/payments/payments.repository';
+import { refundsRepository } from '../modules/payments/refund.repository';
 import { paymentsService } from '../modules/payments/payments.service';
 import { webhookService } from '../modules/payments/webhook.service';
+import { notificationRepository } from '../modules/notifications/notification.repository';
+import { notificationService } from '../modules/notifications/notification.service';
+import { NotificationDeliveryWorker } from '../modules/notifications/delivery/delivery.worker';
+import { INotificationProvider } from '../modules/notifications/providers/notification-provider.interface';
 import { RazorpayPaymentProvider } from '../modules/payments/providers/razorpay.provider';
 import { getTodayInKolkata } from '../modules/bookings/bookings.validation';
 
@@ -221,11 +231,17 @@ describe('DAY 24 — Payment Replica Set Integration Tests (ACID Transactions & 
     bookingsService.setPropertyRepository(propertyRepository);
     bookingsService.setRoomRepository(roomRepository);
     paymentsService.setRepository(paymentsRepository);
+    paymentsService.setRefundsRepository(refundsRepository);
     paymentsService.setBookingsRepository(bookingsRepository);
     paymentsService.setPropertyRepository(propertyRepository);
+    paymentsService.setNotificationService(notificationService);
     paymentsService.setProvider(testProvider);
     webhookService.setRepository(paymentsRepository);
+    webhookService.setRefundsRepository(refundsRepository);
+    webhookService.setBookingsRepository(bookingsRepository);
+    webhookService.setNotificationService(notificationService);
     webhookService.setProvider(testProvider);
+    notificationService.setRepository(notificationRepository);
 
     app = createApp();
 
@@ -344,6 +360,12 @@ describe('DAY 24 — Payment Replica Set Integration Tests (ACID Transactions & 
       PaymentModel.init(),
       PaymentWebhookEventModel.init(),
       RoomInventoryModel.init(),
+      RefundModel.init(),
+      AuditLogModel.init(),
+      NotificationModel.init(),
+      NotificationOutboxModel.init(),
+      NotificationPreferenceModel.init(),
+      DeviceTokenModel.init(),
     ]);
   });
 
@@ -370,6 +392,8 @@ describe('DAY 24 — Payment Replica Set Integration Tests (ACID Transactions & 
     await RefundModel.deleteMany({});
     await NotificationModel.deleteMany({});
     await NotificationOutboxModel.deleteMany({});
+    await NotificationPreferenceModel.deleteMany({});
+    await DeviceTokenModel.deleteMany({});
   });
 
   // Helper to seed a fresh active booking & hold on MongoDB
@@ -1297,5 +1321,478 @@ describe('DAY 24 — Payment Replica Set Integration Tests (ACID Transactions & 
     } finally {
       paymentsRepository.settleRefundBalance = origSettle;
     }
+  });
+
+  it('11. Replica Set (Real Driver Recovery): UnknownTransactionCommitResult on real ClientSession.commitTransaction retries commit without re-executing business logic', async () => {
+    const { booking } = await seedBookingAndHold();
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${booking._id}/payments`, {
+      token: touristToken,
+    });
+    assert.strictEqual(initRes.status, 201);
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const providerPaymentId = 'pay_replica_unknown_commit_11';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${providerPaymentId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: providerPaymentId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    const refundRef = `RFND-${Date.now()}-11`;
+    const providerRefundId = 'rfnd_replica_unknown_commit_11';
+    const refundDoc = await RefundModel.create({
+      refundReference: refundRef,
+      paymentId: new Types.ObjectId(paymentId),
+      bookingId: booking._id,
+      touristAccountId: touristId,
+      adminAccountId: new Types.ObjectId(),
+      provider: PAYMENT_PROVIDERS.RAZORPAY,
+      providerPaymentId,
+      providerRefundId,
+      amountPaise: 600000,
+      currency: 'INR',
+      status: REFUND_STATUSES.PENDING,
+      reason: 'Replica set real driver UnknownTransactionCommitResult test 11',
+    });
+
+    await PaymentModel.updateOne(
+      { _id: new Types.ObjectId(paymentId) },
+      { $set: { pendingRefundPaise: 600000, cumulativeRefundedPaise: 0 } },
+    );
+
+    let settleInvocations = 0;
+    const origSettle = paymentsRepository.settleRefundBalance.bind(paymentsRepository);
+    paymentsRepository.settleRefundBalance = async (...args: any[]) => {
+      settleInvocations++;
+      return origSettle(...(args as [any, any, any, any, any]));
+    };
+
+    // Intercept real mongoose.startSession to inject UnknownTransactionCommitResult AFTER primary commits on attempt 1
+    let commitCallCount = 0;
+    const origStartSession = mongoose.startSession.bind(mongoose);
+    (mongoose as any).startSession = async (...args: any[]) => {
+      const session = await origStartSession(...args);
+      const origCommit = session.commitTransaction.bind(session);
+      session.commitTransaction = async (...commitArgs: any[]) => {
+        commitCallCount++;
+        const res = await origCommit(...commitArgs);
+        if (commitCallCount === 1) {
+          // Simulates wire-level ACK loss AFTER mongod replica set committed txnNumber!
+          const netErr = new MongoNetworkError('Simulated dropped ACK on commitTransaction response');
+          netErr.addErrorLabel('UnknownTransactionCommitResult');
+          throw netErr;
+        }
+        return res;
+      };
+      return session;
+    };
+
+    const webhookBody = {
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: providerRefundId,
+            payment_id: providerPaymentId,
+            amount: 600000,
+            currency: 'INR',
+          },
+        },
+      },
+    };
+    const rawStr = JSON.stringify(webhookBody);
+    const validWebhookSig = crypto
+      .createHmac('sha256', testWebhookSecret)
+      .update(rawStr)
+      .digest('hex');
+
+    try {
+      const res = await dispatchRequest(app, 'POST', '/api/v1/webhooks/razorpay', {
+        headers: {
+          'x-razorpay-signature': validWebhookSig,
+          'x-razorpay-event-id': 'evt_replica_unknown_commit_11',
+          'content-type': 'application/json',
+        },
+        body: webhookBody,
+      });
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.data.status, 'PROCESSED');
+
+      // Real MongoDB driver retried commitTransaction (2 commit calls) while executing fn ONCE (1 settle call)!
+      assert.strictEqual(commitCallCount, 2);
+      assert.strictEqual(settleInvocations, 1);
+
+      const finalRefund = await RefundModel.findById(refundDoc._id);
+      assert.ok(finalRefund);
+      assert.strictEqual(finalRefund.status, REFUND_STATUSES.PROCESSED);
+
+      const finalPayment = await PaymentModel.findById(paymentId);
+      assert.ok(finalPayment);
+      assert.strictEqual(finalPayment.pendingRefundPaise, 0);
+      assert.strictEqual(finalPayment.cumulativeRefundedPaise, 600000);
+
+      const auditCount = await AuditLogModel.countDocuments({
+        targetEntityId: new Types.ObjectId(paymentId),
+        action: 'PAYMENT_REFUNDED',
+      });
+      assert.strictEqual(auditCount, 1);
+
+      const outboxCount = await NotificationOutboxModel.countDocuments({
+        idempotencyKey: `evt_rfnd_proc_${refundDoc._id.toString()}`,
+      });
+      assert.strictEqual(outboxCount, 1);
+
+      // Subsequent duplicate webhook returns ALREADY_PROCESSED with zero extra mutations
+      const dupRes = await dispatchRequest(app, 'POST', '/api/v1/webhooks/razorpay', {
+        headers: {
+          'x-razorpay-signature': validWebhookSig,
+          'x-razorpay-event-id': 'evt_replica_unknown_commit_dup_11',
+          'content-type': 'application/json',
+        },
+        body: webhookBody,
+      });
+      assert.strictEqual(dupRes.status, 200);
+      assert.strictEqual(dupRes.body.data.status, 'ALREADY_PROCESSED');
+      assert.strictEqual(settleInvocations, 1);
+      assert.strictEqual(
+        await AuditLogModel.countDocuments({
+          targetEntityId: new Types.ObjectId(paymentId),
+          action: 'PAYMENT_REFUNDED',
+        }),
+        1,
+      );
+      assert.strictEqual(
+        await NotificationOutboxModel.countDocuments({
+          idempotencyKey: `evt_rfnd_proc_${refundDoc._id.toString()}`,
+        }),
+        1,
+      );
+    } finally {
+      (mongoose as any).startSession = origStartSession;
+      paymentsRepository.settleRefundBalance = origSettle;
+    }
+  });
+
+  it('12. Replica Set: Preference read receives active ClientSession inside refund transaction and respects paymentUpdates opt-out', async () => {
+    const { booking } = await seedBookingAndHold();
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${booking._id}/payments`, {
+      token: touristToken,
+    });
+    assert.strictEqual(initRes.status, 201);
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const providerPaymentId = 'pay_replica_pref_sess_12';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${providerPaymentId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: providerPaymentId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    // Opt out of paymentUpdates in MongoDB NotificationPreference collection
+    await NotificationPreferenceModel.findOneAndUpdate(
+      { accountId: touristId },
+      { $set: { bookingUpdates: true, paymentUpdates: false, socialUpdates: true } },
+      { upsert: true, new: true },
+    );
+
+    const refundRef = `RFND-${Date.now()}-12`;
+    const providerRefundId = 'rfnd_replica_pref_sess_12';
+    const refundDoc = await RefundModel.create({
+      refundReference: refundRef,
+      paymentId: new Types.ObjectId(paymentId),
+      bookingId: booking._id,
+      touristAccountId: touristId,
+      adminAccountId: new Types.ObjectId(),
+      provider: PAYMENT_PROVIDERS.RAZORPAY,
+      providerPaymentId,
+      providerRefundId,
+      amountPaise: 600000,
+      currency: 'INR',
+      status: REFUND_STATUSES.PENDING,
+      reason: 'Replica set pref session test 12',
+    });
+
+    await PaymentModel.updateOne(
+      { _id: new Types.ObjectId(paymentId) },
+      { $set: { pendingRefundPaise: 600000, cumulativeRefundedPaise: 0 } },
+    );
+
+    const observedSessions: boolean[] = [];
+    const origGetPrefs = notificationRepository.getPreferences.bind(notificationRepository);
+    notificationRepository.getPreferences = async (accountId, session) => {
+      observedSessions.push(Boolean(session && session.inTransaction()));
+      return origGetPrefs(accountId, session);
+    };
+
+    const webhookBody = {
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: providerRefundId,
+            payment_id: providerPaymentId,
+            amount: 600000,
+            currency: 'INR',
+          },
+        },
+      },
+    };
+    const rawStr = JSON.stringify(webhookBody);
+    const validWebhookSig = crypto
+      .createHmac('sha256', testWebhookSecret)
+      .update(rawStr)
+      .digest('hex');
+
+    try {
+      const res = await dispatchRequest(app, 'POST', '/api/v1/webhooks/razorpay', {
+        headers: {
+          'x-razorpay-signature': validWebhookSig,
+          'x-razorpay-event-id': 'evt_replica_pref_sess_12',
+          'content-type': 'application/json',
+        },
+        body: webhookBody,
+      });
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.data.status, 'PROCESSED');
+      assert.ok(observedSessions.includes(true), 'getPreferences must receive active in-transaction ClientSession');
+
+      // Opt-out suppressed Notification and NotificationOutbox creation
+      const outboxCount = await NotificationOutboxModel.countDocuments({
+        idempotencyKey: `evt_rfnd_proc_${refundDoc._id.toString()}`,
+      });
+      assert.strictEqual(outboxCount, 0);
+    } finally {
+      notificationRepository.getPreferences = origGetPrefs;
+    }
+  });
+
+  it('13. Replica Set: In-transaction payment identity mismatch aborts ACID transaction with zero balance, audit, or outbox mutations', async () => {
+    const { booking } = await seedBookingAndHold();
+    const initRes = await dispatchRequest(app, 'POST', `/api/v1/tourist/bookings/${booking._id}/payments`, {
+      token: touristToken,
+    });
+    assert.strictEqual(initRes.status, 201);
+    const paymentId = initRes.body.data.payment.id;
+    const orderId = initRes.body.data.checkoutData.orderId;
+    const providerPaymentId = 'pay_replica_toctou_13';
+
+    const validSignature = crypto
+      .createHmac('sha256', testKeySecret)
+      .update(`${orderId}|${providerPaymentId}`)
+      .digest('hex');
+
+    await dispatchRequest(app, 'POST', '/api/v1/tourist/payments/verify', {
+      token: touristToken,
+      body: {
+        paymentId,
+        razorpay_order_id: orderId,
+        razorpay_payment_id: providerPaymentId,
+        razorpay_signature: validSignature,
+      },
+    });
+
+    const refundRef = `RFND-${Date.now()}-13`;
+    const providerRefundId = 'rfnd_replica_toctou_13';
+    const refundDoc = await RefundModel.create({
+      refundReference: refundRef,
+      paymentId: new Types.ObjectId(paymentId),
+      bookingId: booking._id,
+      touristAccountId: touristId,
+      adminAccountId: new Types.ObjectId(),
+      provider: PAYMENT_PROVIDERS.RAZORPAY,
+      providerPaymentId,
+      providerRefundId,
+      amountPaise: 600000,
+      currency: 'INR',
+      status: REFUND_STATUSES.PENDING,
+      reason: 'Replica set TOCTOU identity mismatch test 13',
+    });
+
+    await PaymentModel.updateOne(
+      { _id: new Types.ObjectId(paymentId) },
+      { $set: { pendingRefundPaise: 600000, cumulativeRefundedPaise: 0 } },
+    );
+
+    // Mutate Payment providerPaymentId inside session snapshot read to simulate concurrent TOCTOU modification
+    const origFindPaymentById = paymentsRepository.findPaymentById.bind(paymentsRepository);
+    paymentsRepository.findPaymentById = async (id, session) => {
+      const p = await origFindPaymentById(id, session);
+      if (session && p) {
+        return { ...p, providerPaymentId: 'pay_mutated_inside_tx' };
+      }
+      return p;
+    };
+
+    const webhookBody = {
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: {
+            id: providerRefundId,
+            payment_id: providerPaymentId,
+            amount: 600000,
+            currency: 'INR',
+          },
+        },
+      },
+    };
+    const rawStr = JSON.stringify(webhookBody);
+    const validWebhookSig = crypto
+      .createHmac('sha256', testWebhookSecret)
+      .update(rawStr)
+      .digest('hex');
+
+    try {
+      const res = await dispatchRequest(app, 'POST', '/api/v1/webhooks/razorpay', {
+        headers: {
+          'x-razorpay-signature': validWebhookSig,
+          'x-razorpay-event-id': 'evt_replica_toctou_13',
+          'content-type': 'application/json',
+        },
+        body: webhookBody,
+      });
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.data.status, 'PAYMENT_MISMATCH');
+
+      // Zero financial, refund, audit, or outbox mutations
+      const storedRefund = await RefundModel.findById(refundDoc._id);
+      assert.strictEqual(storedRefund?.status, REFUND_STATUSES.PENDING);
+
+      const storedPayment = await PaymentModel.findById(paymentId);
+      assert.strictEqual(storedPayment?.pendingRefundPaise, 600000);
+      assert.strictEqual(storedPayment?.cumulativeRefundedPaise, 0);
+
+      const auditCount = await AuditLogModel.countDocuments({
+        targetEntityId: new Types.ObjectId(paymentId),
+        action: 'PAYMENT_REFUNDED',
+      });
+      assert.strictEqual(auditCount, 0);
+
+      const outboxCount = await NotificationOutboxModel.countDocuments({
+        idempotencyKey: `evt_rfnd_proc_${refundDoc._id.toString()}`,
+      });
+      assert.strictEqual(outboxCount, 0);
+    } finally {
+      paymentsRepository.findPaymentById = origFindPaymentById;
+    }
+  });
+
+  it('14. Replica Set: MongoDB NotificationOutboxModel stale lease recovery, concurrent worker isolation, and lockedBy fencing', async () => {
+    await DeviceTokenModel.create({
+      accountId: touristId,
+      deviceToken: 'fcm_replica_token_14_valid',
+      platform: DEVICE_PLATFORMS.ANDROID,
+      isActive: true,
+      lastSeenAt: new Date(),
+    });
+
+    const notif1 = await NotificationModel.create({
+      recipientAccountId: touristId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Stale Lease',
+      body: 'Stale lease body',
+      deliveryStatus: NOTIFICATION_DELIVERY_STATUSES.PENDING,
+    });
+    const notif2 = await NotificationModel.create({
+      recipientAccountId: touristId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Concurrent Claim',
+      body: 'Concurrent claim body',
+      deliveryStatus: NOTIFICATION_DELIVERY_STATUSES.PENDING,
+    });
+
+    const staleOutbox = await NotificationOutboxModel.create({
+      notificationId: notif1._id,
+      recipientAccountId: touristId,
+      idempotencyKey: 'evt_replica_stale_lease_14',
+      eventType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      payload: { title: 'Refund Stale Lease', body: 'Stale lease body', data: {} },
+      status: NOTIFICATION_DELIVERY_STATUSES.PENDING,
+      lockedAt: new Date(Date.now() - 60000), // Expired 60s ago
+      lockedBy: 'crashed-mongo-worker',
+      nextRetryAt: new Date(Date.now() - 1000),
+    });
+
+    const freshOutbox = await NotificationOutboxModel.create({
+      notificationId: notif2._id,
+      recipientAccountId: touristId,
+      idempotencyKey: 'evt_replica_fresh_claim_14',
+      eventType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      payload: { title: 'Refund Concurrent Claim', body: 'Concurrent claim body', data: {} },
+      status: NOTIFICATION_DELIVERY_STATUSES.PENDING,
+      lockedAt: null,
+      lockedBy: null,
+      nextRetryAt: new Date(Date.now() - 1000),
+    });
+
+    const sentEventIds: string[] = [];
+    const trackingProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: async (params) => {
+        await new Promise((r) => setTimeout(r, 20));
+        if (params.idempotencyKey) {
+          sentEventIds.push(params.idempotencyKey);
+        }
+        return { success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] };
+      },
+    };
+
+    const workerA = new NotificationDeliveryWorker(notificationRepository, trackingProvider, 'mongo-worker-A');
+    const workerB = new NotificationDeliveryWorker(notificationRepository, trackingProvider, 'mongo-worker-B');
+
+    const [resA, resB] = await Promise.all([
+      workerA.processPendingOutboxBatch(10),
+      workerB.processPendingOutboxBatch(10),
+    ]);
+
+    assert.strictEqual(resA.deliveredCount + resB.deliveredCount, 2);
+    assert.strictEqual((resA.recoveredLeasesCount || 0) + (resB.recoveredLeasesCount || 0), 1);
+    assert.strictEqual(sentEventIds.length, 2);
+    assert.strictEqual(new Set(sentEventIds).size, 2);
+
+    const dbStale = await NotificationOutboxModel.findById(staleOutbox._id);
+    const dbFresh = await NotificationOutboxModel.findById(freshOutbox._id);
+    assert.strictEqual(dbStale?.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+    assert.strictEqual(dbFresh?.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+    assert.strictEqual(dbStale?.lockedAt, null);
+    assert.strictEqual(dbStale?.lockedBy, null);
+
+    // Fencing test on real MongoDB NotificationOutboxModel
+    await NotificationOutboxModel.updateOne(
+      { _id: staleOutbox._id },
+      { $set: { status: NOTIFICATION_DELIVERY_STATUSES.PENDING, lockedAt: new Date(), lockedBy: 'mongo-worker-B' } },
+    );
+    const fencedOut = await notificationRepository.updateOutboxResultWithLeaseCheck(
+      staleOutbox._id,
+      'crashed-mongo-worker',
+      { status: NOTIFICATION_DELIVERY_STATUSES.DEAD_LETTER },
+    );
+    assert.strictEqual(fencedOut, false);
+    const verifiedAfterFence = await NotificationOutboxModel.findById(staleOutbox._id);
+    assert.strictEqual(verifiedAfterFence?.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+    assert.strictEqual(verifiedAfterFence?.lockedBy, 'mongo-worker-B');
   });
 });

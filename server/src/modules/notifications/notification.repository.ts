@@ -46,6 +46,7 @@ export class NotificationRepository {
   public inMemoryNotifications = new Map<string, any>();
   public inMemoryOutbox = new Map<string, any>();
   public inMemoryDeviceTokens = new Map<string, any>();
+  public inMemoryPreferences = new Map<string, any>();
 
   constructor(
     private readonly notifModel: Model<INotificationDocument> = NotificationModel,
@@ -453,6 +454,24 @@ export class NotificationRepository {
     }
   }
 
+  public async findOutboxByIdempotencyKey(
+    idempotencyKey: string,
+    session?: ClientSession,
+  ): Promise<INotificationOutboxDocument | null> {
+    if (mongoose.connection.readyState !== 1) {
+      for (const item of this.inMemoryOutbox.values()) {
+        if (item.idempotencyKey === idempotencyKey) {
+          return item as INotificationOutboxDocument;
+        }
+      }
+      return null;
+    }
+
+    return this.outboxModel
+      .findOne({ idempotencyKey })
+      .session(session || null);
+  }
+
   public async findPendingOutboxBatch(
     batchSize: number = NOTIFICATION_RULES.BATCH_SIZE,
     referenceNow: Date = new Date(),
@@ -464,6 +483,7 @@ export class NotificationRepository {
             item.status === NOTIFICATION_DELIVERY_STATUSES.PENDING &&
             new Date(item.nextRetryAt).getTime() <= referenceNow.getTime(),
         )
+        .sort((a, b) => new Date(a.nextRetryAt).getTime() - new Date(b.nextRetryAt).getTime())
         .slice(0, batchSize);
     }
 
@@ -478,23 +498,48 @@ export class NotificationRepository {
 
   /**
    * Atomically claims a batch of pending outbox records using a lease lock.
-   * Prevents concurrent worker instances from processing identical push notifications.
+   * Prevents concurrent worker instances from processing identical push notifications
+   * and recovers expired leases from crashed workers.
    */
   public async claimPendingOutboxBatch(
     batchSize: number = NOTIFICATION_RULES.BATCH_SIZE,
     referenceNow: Date = new Date(),
     workerId: string = `worker-${process.pid}-${Date.now()}`,
-    leaseMs: number = 30000,
-  ): Promise<INotificationOutboxDocument[]> {
-    if (mongoose.connection.readyState !== 1 || this.constructor !== NotificationRepository) {
+    leaseMs: number = NOTIFICATION_RULES.LEASE_DURATION_MS,
+  ): Promise<Array<INotificationOutboxDocument & { recoveredFromWorkerId?: string | null }>> {
+    if (this.constructor !== NotificationRepository) {
       return this.findPendingOutboxBatch(batchSize, referenceNow);
     }
 
     const leaseCutoff = new Date(referenceNow.getTime() - leaseMs);
-    const claimed: INotificationOutboxDocument[] = [];
+
+    if (mongoose.connection.readyState !== 1) {
+      const candidates = Array.from(this.inMemoryOutbox.values())
+        .filter(
+          (item) =>
+            item.status === NOTIFICATION_DELIVERY_STATUSES.PENDING &&
+            new Date(item.nextRetryAt).getTime() <= referenceNow.getTime() &&
+            (!item.lockedAt || new Date(item.lockedAt).getTime() < leaseCutoff.getTime()),
+        )
+        .sort((a, b) => new Date(a.nextRetryAt).getTime() - new Date(b.nextRetryAt).getTime())
+        .slice(0, batchSize);
+
+      return candidates.map((item) => {
+        const previousOwner = item.lockedAt && item.lockedBy ? String(item.lockedBy) : null;
+        item.lockedAt = referenceNow;
+        item.lockedBy = workerId;
+        return {
+          ...item,
+          ...(previousOwner ? { recoveredFromWorkerId: previousOwner } : {}),
+        };
+      });
+    }
+
+    const claimed: Array<INotificationOutboxDocument & { recoveredFromWorkerId?: string | null }> = [];
 
     for (let i = 0; i < batchSize; i++) {
-      const doc = await this.outboxModel.findOneAndUpdate(
+      // Return pre-claim image atomically so we can detect stale lease recoveries
+      const prevDoc = await this.outboxModel.findOneAndUpdate(
         {
           status: NOTIFICATION_DELIVERY_STATUSES.PENDING,
           nextRetryAt: { $lte: referenceNow },
@@ -510,13 +555,23 @@ export class NotificationRepository {
             lockedBy: workerId,
           },
         },
-        { new: true, sort: { nextRetryAt: 1 } },
+        { new: false, sort: { nextRetryAt: 1 } },
       );
 
-      if (!doc) {
+      if (!prevDoc) {
         break;
       }
-      claimed.push(doc);
+
+      const previousOwner = prevDoc.lockedAt && prevDoc.lockedBy ? String(prevDoc.lockedBy) : null;
+      const obj = prevDoc.toObject() as INotificationOutboxDocument & {
+        recoveredFromWorkerId?: string | null;
+      };
+      obj.lockedAt = referenceNow;
+      obj.lockedBy = workerId;
+      if (previousOwner) {
+        obj.recoveredFromWorkerId = previousOwner;
+      }
+      claimed.push(obj);
     }
 
     return claimed;
@@ -537,7 +592,10 @@ export class NotificationRepository {
     if (mongoose.connection.readyState !== 1) {
       const doc = this.inMemoryOutbox.get(outboxId.toString());
       if (doc) {
-        Object.assign(doc, updates);
+        Object.assign(doc, updates, {
+          lockedAt: updates.lockedAt !== undefined ? updates.lockedAt : null,
+          lockedBy: updates.lockedBy !== undefined ? updates.lockedBy : null,
+        });
       }
       return;
     }
@@ -558,16 +616,69 @@ export class NotificationRepository {
     );
   }
 
+  /**
+   * Fenced outbox acknowledgement: succeeds only if the caller still owns the lease (lockedBy).
+   * Prevents a slow worker whose lease expired from overwriting a newer worker's state.
+   */
+  public async updateOutboxResultWithLeaseCheck(
+    outboxId: Types.ObjectId,
+    expectedLockedBy: string,
+    updates: {
+      status: NotificationDeliveryStatus;
+      attempts?: number;
+      nextRetryAt?: Date;
+      lastError?: string;
+      processedAt?: Date | null;
+      lockedAt?: Date | null;
+      lockedBy?: string | null;
+    },
+  ): Promise<boolean> {
+    if (mongoose.connection.readyState !== 1) {
+      const doc = this.inMemoryOutbox.get(outboxId.toString());
+      if (!doc || doc.lockedBy !== expectedLockedBy) {
+        return false;
+      }
+      Object.assign(doc, updates, {
+        lockedAt: updates.lockedAt !== undefined ? updates.lockedAt : null,
+        lockedBy: updates.lockedBy !== undefined ? updates.lockedBy : null,
+      });
+      return true;
+    }
+
+    const res = await this.outboxModel.updateOne(
+      { _id: outboxId, lockedBy: expectedLockedBy },
+      {
+        $set: {
+          status: updates.status,
+          lockedAt: updates.lockedAt !== undefined ? updates.lockedAt : null,
+          lockedBy: updates.lockedBy !== undefined ? updates.lockedBy : null,
+          ...(updates.attempts !== undefined ? { attempts: updates.attempts } : {}),
+          ...(updates.nextRetryAt ? { nextRetryAt: updates.nextRetryAt } : {}),
+          ...(updates.lastError !== undefined ? { lastError: updates.lastError } : {}),
+          ...(updates.processedAt !== undefined ? { processedAt: updates.processedAt } : {}),
+        },
+      },
+    );
+
+    return res.matchedCount > 0;
+  }
+
   // ==========================================================================
   // PREFERENCE METHODS
   // ==========================================================================
 
   public async getPreferences(
     accountId: Types.ObjectId | string,
+    session?: ClientSession,
   ): Promise<INotificationPreferenceDocument> {
     const accId = typeof accountId === 'string' ? new Types.ObjectId(accountId) : accountId;
+    const accIdStr = accId.toString();
 
     if (mongoose.connection.readyState !== 1) {
+      const existing = this.inMemoryPreferences.get(accIdStr);
+      if (existing) {
+        return existing as INotificationPreferenceDocument;
+      }
       return {
         _id: new Types.ObjectId(),
         accountId: accId,
@@ -577,14 +688,31 @@ export class NotificationRepository {
       } as unknown as INotificationPreferenceDocument;
     }
 
-    let pref = await this.prefModel.findOne({ accountId: accId });
+    const pref = await this.prefModel.findOne({ accountId: accId }).session(session || null);
     if (!pref) {
-      pref = await this.prefModel.create({
-        accountId: accId,
-        bookingUpdates: true,
-        paymentUpdates: true,
-        socialUpdates: true,
-      });
+      // Inside an active transaction, return default flags without performing an unrequested write
+      if (session) {
+        return {
+          _id: new Types.ObjectId(),
+          accountId: accId,
+          bookingUpdates: true,
+          paymentUpdates: true,
+          socialUpdates: true,
+        } as unknown as INotificationPreferenceDocument;
+      }
+
+      return this.prefModel.findOneAndUpdate(
+        { accountId: accId },
+        {
+          $setOnInsert: {
+            accountId: accId,
+            bookingUpdates: true,
+            paymentUpdates: true,
+            socialUpdates: true,
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true },
+      );
     }
     return pref;
   }
@@ -598,15 +726,24 @@ export class NotificationRepository {
     },
   ): Promise<INotificationPreferenceDocument> {
     const accId = typeof accountId === 'string' ? new Types.ObjectId(accountId) : accountId;
+    const accIdStr = accId.toString();
 
     if (mongoose.connection.readyState !== 1) {
-      return {
+      const current = this.inMemoryPreferences.get(accIdStr) || {
         _id: new Types.ObjectId(),
         accountId: accId,
-        bookingUpdates: updates.bookingUpdates ?? true,
-        paymentUpdates: updates.paymentUpdates ?? true,
-        socialUpdates: updates.socialUpdates ?? true,
-      } as unknown as INotificationPreferenceDocument;
+        bookingUpdates: true,
+        paymentUpdates: true,
+        socialUpdates: true,
+      };
+      const updated = {
+        ...current,
+        ...(updates.bookingUpdates !== undefined ? { bookingUpdates: updates.bookingUpdates } : {}),
+        ...(updates.paymentUpdates !== undefined ? { paymentUpdates: updates.paymentUpdates } : {}),
+        ...(updates.socialUpdates !== undefined ? { socialUpdates: updates.socialUpdates } : {}),
+      };
+      this.inMemoryPreferences.set(accIdStr, updated);
+      return updated as unknown as INotificationPreferenceDocument;
     }
 
     const pref = await this.prefModel.findOneAndUpdate(

@@ -72,21 +72,33 @@ export class FirebaseNotificationProvider implements INotificationProvider {
 
     // Production Firebase FCM v1 HTTP / Admin Integration
     try {
-      // FCM message payload structure
+      const enrichedData: Record<string, string> = {
+        ...(input.data || {}),
+        ...(input.idempotencyKey ? { eventId: input.idempotencyKey } : {}),
+        ...(input.notificationId ? { notificationId: input.notificationId } : {}),
+        ...(input.eventType ? { eventType: input.eventType } : {}),
+      };
+      const collapseKey = input.idempotencyKey
+        ? input.idempotencyKey.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64)
+        : undefined;
+
+      // FCM message payload structure with stable client deduplication & collapse identifiers
       const _payload = {
         notification: {
           title: input.title,
           body: input.body,
         },
-        data: input.data || {},
+        data: enrichedData,
         android: {
           priority: 'high',
+          ...(collapseKey ? { collapseKey } : {}),
           notification: {
             channelId: 'kerala_tourism_alerts',
             defaultSound: true,
           },
         },
         apns: {
+          ...(collapseKey ? { headers: { 'apns-collapse-id': collapseKey } } : {}),
           payload: {
             aps: {
               sound: 'default',

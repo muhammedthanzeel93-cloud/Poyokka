@@ -23,6 +23,10 @@ import { BookingsRepository, bookingsRepository } from '../bookings/bookings.rep
 import { PropertyRepository, propertyRepository } from '../properties/property.repository';
 import { AuditLogService, auditLogService } from '../admin/audit-log.service';
 import { NotificationService, notificationService } from '../notifications/notification.service';
+import {
+  NotificationDeliveryWorker,
+  notificationDeliveryWorker,
+} from '../notifications/delivery/delivery.worker';
 import { NOTIFICATION_TYPES } from '@kerala-tourism/constants';
 import {
   RefundPaymentInput,
@@ -47,6 +51,7 @@ export class PaymentsService {
   private provider: IPaymentProvider;
   private auditService: AuditLogService;
   private notifService: NotificationService;
+  private deliveryWorker: NotificationDeliveryWorker;
 
   constructor(
     repo: PaymentsRepository = paymentsRepository,
@@ -56,6 +61,7 @@ export class PaymentsService {
     auditService: AuditLogService = auditLogService,
     notifService: NotificationService = notificationService,
     refundsRepo: RefundsRepository = refundsRepository,
+    deliveryWorker: NotificationDeliveryWorker = notificationDeliveryWorker,
   ) {
     this.repo = repo;
     this.refundsRepo = refundsRepo;
@@ -64,12 +70,17 @@ export class PaymentsService {
     this.provider = provider;
     this.auditService = auditService;
     this.notifService = notifService;
+    this.deliveryWorker = deliveryWorker;
 
     // Link in-memory test stores
     this.repo.setBookingMemoryStores(
       this.bookingsRepo.inMemoryBookings,
       this.bookingsRepo.inMemoryHolds,
     );
+  }
+
+  public setDeliveryWorker(worker: NotificationDeliveryWorker): void {
+    this.deliveryWorker = worker;
   }
 
   public get repository(): PaymentsRepository {
@@ -745,37 +756,116 @@ export class PaymentsService {
       );
     }
 
-    // 6. Database-level atomic balance reservation
-    const reservedPayment = await this.repo.reserveRefundBalance(
-      payment._id,
-      requestedAmountPaise,
-    );
-    if (!reservedPayment) {
-      throw new ConflictError(
-        'Concurrent refund attempt exceeded remaining refundable balance',
-        'REFUND_BALANCE_EXCEEDED',
-      );
+    // 6-7. Atomic balance reservation & PROCESSING refund creation inside transaction BEFORE external gateway call
+    const refundRef = `RFND-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    let refundRecord: IRefundLean;
+    try {
+      const txReserved = await this.repo.withTransaction(async (session) => {
+        const txPayment = await this.repo.findPaymentById(payment._id, session);
+        if (!txPayment) {
+          throw new NotFoundError('Payment record not found', 'PAYMENT_NOT_FOUND');
+        }
+
+        if (input.idempotencyKey) {
+          const existing = await this.refundsRepo.findRefundByPaymentAndIdempotencyKey(
+            txPayment._id,
+            input.idempotencyKey,
+            session,
+          );
+          if (existing) {
+            return { replay: existing, latestPayment: txPayment, created: null };
+          }
+        }
+
+        const txCumulative = txPayment.cumulativeRefundedPaise || 0;
+        const txPending = txPayment.pendingRefundPaise || 0;
+        const txRemaining = Math.max(0, txPayment.amountPaise - (txCumulative + txPending));
+        if (requestedAmountPaise <= 0 || requestedAmountPaise > txRemaining) {
+          throw new ConflictError(
+            'Concurrent refund attempt exceeded remaining refundable balance',
+            'REFUND_BALANCE_EXCEEDED',
+          );
+        }
+
+        const reservedPayment = await this.repo.reserveRefundBalance(
+          txPayment._id,
+          requestedAmountPaise,
+          session,
+        );
+        if (!reservedPayment) {
+          throw new ConflictError(
+            'Concurrent refund attempt exceeded remaining refundable balance',
+            'REFUND_BALANCE_EXCEEDED',
+          );
+        }
+
+        const created = await this.refundsRepo.createRefund(
+          {
+            refundReference: refundRef,
+            paymentId: txPayment._id,
+            bookingId: txPayment.bookingId,
+            touristAccountId: txPayment.touristAccountId,
+            provider: txPayment.provider,
+            providerPaymentId: txPayment.providerPaymentId!,
+            amountPaise: requestedAmountPaise,
+            currency: txPayment.currency,
+            status: REFUND_STATUSES.PROCESSING,
+            reason: input.reason || 'Administrative refund processed',
+            adminAccountId: new Types.ObjectId(adminAccountId),
+            idempotencyKey: input.idempotencyKey || null,
+            providerReference: `rcpt_${refundRef}`,
+          },
+          session,
+        );
+
+        return { replay: null, latestPayment: reservedPayment, created };
+      });
+
+      if (txReserved.replay) {
+        const remaining = Math.max(
+          0,
+          txReserved.latestPayment.amountPaise -
+            ((txReserved.latestPayment.cumulativeRefundedPaise || 0) +
+              (txReserved.latestPayment.pendingRefundPaise || 0)),
+        );
+        return {
+          refund: this.mapRefundToDto(txReserved.replay),
+          payment: this.mapPaymentToDto(txReserved.latestPayment),
+          remainingRefundablePaise: remaining,
+          refundId: txReserved.replay.providerRefundId || txReserved.replay.refundReference,
+          amountPaise: txReserved.replay.amountPaise,
+          message: `Refund ${txReserved.replay.refundReference} retrieved via idempotent replay`,
+        };
+      }
+
+      refundRecord = txReserved.created!;
+    } catch (reserveErr: any) {
+      if (reserveErr?.code === 11000 && input.idempotencyKey) {
+        const existing = await this.refundsRepo.findRefundByPaymentAndIdempotencyKey(
+          payment._id,
+          input.idempotencyKey,
+        );
+        if (existing) {
+          const latestPayment = await this.repo.findPaymentById(payment._id);
+          const remaining = Math.max(
+            0,
+            payment.amountPaise -
+              ((latestPayment?.cumulativeRefundedPaise || 0) + (latestPayment?.pendingRefundPaise || 0)),
+          );
+          return {
+            refund: this.mapRefundToDto(existing),
+            payment: this.mapPaymentToDto(latestPayment || payment),
+            remainingRefundablePaise: remaining,
+            refundId: existing.providerRefundId || existing.refundReference,
+            amountPaise: existing.amountPaise,
+            message: `Refund ${existing.refundReference} retrieved via idempotent replay`,
+          };
+        }
+      }
+      throw reserveErr;
     }
 
-    // 7. Create persistent Refund record in PROCESSING state
-    const refundRef = `RFND-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const refundRecord = await this.refundsRepo.createRefund({
-      refundReference: refundRef,
-      paymentId: payment._id,
-      bookingId: payment.bookingId,
-      touristAccountId: payment.touristAccountId,
-      provider: payment.provider,
-      providerPaymentId: payment.providerPaymentId,
-      amountPaise: requestedAmountPaise,
-      currency: payment.currency,
-      status: REFUND_STATUSES.PROCESSING,
-      reason: input.reason || 'Administrative refund processed',
-      adminAccountId: new Types.ObjectId(adminAccountId),
-      idempotencyKey: input.idempotencyKey || null,
-      providerReference: `rcpt_${refundRef}`,
-    });
-
-    // 8. Invoke Payment Provider Gateway Refund API
+    // 8. Invoke Payment Provider Gateway Refund API (outside any DB transaction)
     let refundResult: any;
     try {
       refundResult = await this.provider.createRefund({
@@ -797,136 +887,191 @@ export class PaymentsService {
         (err.message && err.message.toLowerCase().includes('timed out'));
 
       if (isTimeout) {
-        // Safe timeout handling: Preserve indeterminate pending state, DO NOT release reserved balance!
-        await this.refundsRepo.updateRefund(refundRecord._id, {
-          status: REFUND_STATUSES.PENDING,
-          failureCode: err.code || 'PAYMENT_GATEWAY_TIMEOUT',
-          failureDescription: 'Gateway communication timed out. Preserving pending status for reconciliation.',
-        });
-        await this.repo.updatePayment(payment._id, {
-          status: PAYMENT_STATUSES.REFUND_PENDING,
-        });
+        // Safe timeout handling: Commit indeterminate pending state atomically, then throw
+        await this.repo.withTransaction(async (session) => {
+          await this.refundsRepo.updateRefund(
+            refundRecord._id,
+            {
+              status: REFUND_STATUSES.PENDING,
+              failureCode: err.code || 'PAYMENT_GATEWAY_TIMEOUT',
+              failureDescription: 'Gateway communication timed out. Preserving pending status for reconciliation.',
+            },
+            session,
+          );
+          await this.repo.updatePayment(
+            payment._id,
+            {
+              status: PAYMENT_STATUSES.REFUND_PENDING,
+            },
+            session,
+          );
 
-        await this.auditService.recordAdminAction({
-          actorAccountId: adminAccountId,
-          actorAccountType: 'ADMIN',
-          action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-          targetEntityId: payment._id,
-          targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
-          reason: `Refund timed out at gateway: ${err.message}. Preserved in REFUND_PENDING status.`,
-          beforeState: { status: payment.status },
-          afterState: { status: PAYMENT_STATUSES.REFUND_PENDING, failureCode: 'PAYMENT_GATEWAY_TIMEOUT' },
+          await this.auditService.recordAdminAction(
+            {
+              actorAccountId: adminAccountId,
+              actorAccountType: 'ADMIN',
+              action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
+              targetEntityId: payment._id,
+              targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
+              reason: `Refund timed out at gateway: ${err.message}. Preserved in REFUND_PENDING status.`,
+              beforeState: { status: payment.status },
+              afterState: { status: PAYMENT_STATUSES.REFUND_PENDING, failureCode: 'PAYMENT_GATEWAY_TIMEOUT' },
+            },
+            session,
+          );
         });
 
         throw err;
       }
 
-      // On definitive non-timeout provider failure: Mark refund FAILED and release reserved balance
-      await this.refundsRepo.updateRefund(refundRecord._id, {
-        status: REFUND_STATUSES.FAILED,
-        failureCode: err.code || 'GATEWAY_ERROR',
-        failureDescription: err.message || 'Refund failed at gateway',
-      });
-      await this.repo.releaseRefundBalance(payment._id, requestedAmountPaise);
+      // On definitive non-timeout provider failure: Atomically mark FAILED, release balance, and audit
+      await this.repo.withTransaction(async (session) => {
+        await this.refundsRepo.updateRefund(
+          refundRecord._id,
+          {
+            status: REFUND_STATUSES.FAILED,
+            failureCode: err.code || 'GATEWAY_ERROR',
+            failureDescription: err.message || 'Refund failed at gateway',
+          },
+          session,
+        );
+        await this.repo.releaseRefundBalance(payment._id, requestedAmountPaise, session);
 
-      await this.auditService.recordAdminAction({
-        actorAccountId: adminAccountId,
-        actorAccountType: 'ADMIN',
-        action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-        targetEntityId: payment._id,
-        targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
-        reason: `Refund attempt failed: ${err.message}`,
-        beforeState: { status: payment.status },
-        afterState: { status: 'FAILED', failureCode: err.code || 'GATEWAY_ERROR' },
+        await this.auditService.recordAdminAction(
+          {
+            actorAccountId: adminAccountId,
+            actorAccountType: 'ADMIN',
+            action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
+            targetEntityId: payment._id,
+            targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
+            reason: `Refund attempt failed: ${err.message}`,
+            beforeState: { status: payment.status },
+            afterState: { status: 'FAILED', failureCode: err.code || 'GATEWAY_ERROR' },
+          },
+          session,
+        );
       });
 
       throw err;
     }
 
-    // 9. Process Gateway Response
+    // 9. Process Gateway Response inside Multi-Document ACID Transaction
     if (refundResult.status === 'processed') {
-      const updatedRefund = await this.refundsRepo.updateRefund(refundRecord._id, {
-        status: REFUND_STATUSES.PROCESSED,
-        providerRefundId: refundResult.refundId,
-        processedAt: new Date(),
-      });
+      const txSettlement = await this.repo.withTransaction(async (session) => {
+        const currentRefund = await this.refundsRepo.findRefundById(refundRecord._id, session);
+        const currentPayment = await this.repo.findPaymentById(payment._id, session);
+        if (!currentRefund || !currentPayment) {
+          throw new NotFoundError('Refund or payment disappeared before settlement', 'PAYMENT_NOT_FOUND');
+        }
 
-      const settledPayment = await this.repo.settleRefundBalance(
-        payment._id,
-        requestedAmountPaise,
-        refundResult.refundId,
-        input.reason,
-      );
+        const updatedRefund = await this.refundsRepo.transitionRefundStatus(
+          currentRefund._id,
+          [REFUND_STATUSES.PROCESSING, REFUND_STATUSES.PENDING],
+          REFUND_STATUSES.PROCESSED,
+          {
+            providerRefundId: refundResult.refundId,
+            processedAt: new Date(),
+          },
+          session,
+        );
 
-      const isFullyRefunded = (settledPayment?.cumulativeRefundedPaise || 0) >= payment.amountPaise;
+        if (!updatedRefund) {
+          throw new ConflictError('Refund already transitioned concurrently', 'CONCURRENT_TRANSITION_CONFLICT');
+        }
 
-      // 10. Booking & Inventory Safety
-      if (isFullyRefunded) {
-        const booking = await this.bookingsRepo.findBookingById(payment.bookingId);
-        if (
-          booking &&
-          booking.status !== BOOKING_STATUSES.CANCELLED &&
-          booking.status !== BOOKING_STATUSES.EXPIRED
-        ) {
-          await this.bookingsRepo.updateBooking(booking._id, {
-            status: BOOKING_STATUSES.CANCELLED,
-          });
+        const settledPayment = await this.repo.settleRefundBalance(
+          currentPayment._id,
+          requestedAmountPaise,
+          refundResult.refundId,
+          input.reason,
+          session,
+        );
 
-          // Check if inventory was consumed and release if needed
-          const hold = await this.bookingsRepo.findHoldById(payment.holdId);
-          if (hold && hold.status === INVENTORY_HOLD_STATUSES.CONSUMED) {
-            await this.bookingsRepo.releaseHold(payment.holdId, undefined, undefined, true);
+        const isFullyRefunded = (settledPayment?.cumulativeRefundedPaise || 0) >= currentPayment.amountPaise;
+
+        // 10. Booking & Inventory Safety (Session-Consistent Reads & Writes)
+        if (isFullyRefunded) {
+          const booking = await this.bookingsRepo.findBookingById(currentPayment.bookingId, session);
+          if (
+            booking &&
+            booking.status !== BOOKING_STATUSES.CANCELLED &&
+            booking.status !== BOOKING_STATUSES.EXPIRED
+          ) {
+            await this.bookingsRepo.updateBooking(
+              booking._id,
+              { status: BOOKING_STATUSES.CANCELLED },
+              session,
+            );
+
+            // Check if inventory was consumed and release if needed
+            const hold = await this.bookingsRepo.findHoldById(currentPayment.holdId, session);
+            if (hold && hold.status === INVENTORY_HOLD_STATUSES.CONSUMED) {
+              await this.bookingsRepo.releaseHold(currentPayment.holdId, undefined, session, true);
+            }
           }
         }
-      }
 
-      // 11. Immutable Audit Logging
-      await this.auditService.recordAdminAction({
-        actorAccountId: adminAccountId,
-        actorAccountType: 'ADMIN',
-        action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-        targetEntityId: payment._id,
-        targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
-        reason: input.reason || 'Administrative refund processed',
-        beforeState: {
-          status: payment.status,
-          cumulativeRefundedPaise: currentCumulative,
-        },
-        afterState: {
-          status: settledPayment?.status || PAYMENT_STATUSES.REFUNDED,
-          refundId: refundResult.refundId,
-          refundAmountPaise: requestedAmountPaise,
-          cumulativeRefundedPaise: settledPayment?.cumulativeRefundedPaise,
-        },
+        // 11. Immutable Audit Logging (Inside Transaction)
+        await this.auditService.recordAdminAction(
+          {
+            actorAccountId: adminAccountId,
+            actorAccountType: 'ADMIN',
+            action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
+            targetEntityId: currentPayment._id,
+            targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
+            reason: input.reason || 'Administrative refund processed',
+            beforeState: {
+              status: currentPayment.status,
+              cumulativeRefundedPaise: currentCumulative,
+            },
+            afterState: {
+              status: settledPayment?.status || PAYMENT_STATUSES.REFUNDED,
+              refundId: refundResult.refundId,
+              refundAmountPaise: requestedAmountPaise,
+              cumulativeRefundedPaise: settledPayment?.cumulativeRefundedPaise,
+            },
+          },
+          session,
+        );
+
+        // 12. Durable Outbox & Notification Persistence (Inside Transaction)
+        await this.notifService.publishEvent(
+          {
+            recipientAccountId: currentPayment.touristAccountId.toString(),
+            notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+            title: 'Refund Processed',
+            body: `A refund of ₹${(requestedAmountPaise / 100).toFixed(2)} for payment ${currentPayment.paymentReference} has been processed to your original payment method.`,
+            dataPayload: {
+              route: 'booking_details',
+              bookingId: currentPayment.bookingId.toString(),
+              paymentId: currentPayment._id.toString(),
+              refundId: refundResult.refundId,
+            },
+            relatedResourceType: 'PAYMENT',
+            relatedResourceId: currentPayment._id.toString(),
+            idempotencyKey: `evt_refund_${currentRefund._id.toString()}`,
+          },
+          session,
+        );
+
+        return { updatedRefund, settledPayment };
       });
 
-      // 12. Guest Notification Dispatch
-      await this.notifService
-        .publishEvent({
-          recipientAccountId: payment.touristAccountId.toString(),
-          notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
-          title: 'Refund Processed',
-          body: `A refund of ₹${(requestedAmountPaise / 100).toFixed(2)} for payment ${payment.paymentReference} has been processed to your original payment method.`,
-          dataPayload: {
-            route: 'booking_details',
-            bookingId: payment.bookingId.toString(),
-            paymentId: payment._id.toString(),
-            refundId: refundResult.refundId,
-          },
-          relatedResourceType: 'PAYMENT',
-          relatedResourceId: payment._id.toString(),
-          idempotencyKey: `evt_refund_${refundRecord._id.toString()}`,
-        })
-        .catch((err) => console.error('[Notification Publish Error]:', err));
+      // Post-commit non-blocking outbox worker nudge
+      try {
+        await this.deliveryWorker.processPendingOutboxBatch(1);
+      } catch {
+        // Background periodic worker recovers if immediate dispatch fails
+      }
 
       const finalRemaining = Math.max(
         0,
-        payment.amountPaise - (settledPayment?.cumulativeRefundedPaise || 0),
+        payment.amountPaise - (txSettlement.settledPayment?.cumulativeRefundedPaise || 0),
       );
 
       return {
-        refund: this.mapRefundToDto(updatedRefund || refundRecord),
-        payment: this.mapPaymentToDto(settledPayment || payment),
+        refund: this.mapRefundToDto(txSettlement.updatedRefund || refundRecord),
+        payment: this.mapPaymentToDto(txSettlement.settledPayment || payment),
         remainingRefundablePaise: finalRemaining,
         refundId: refundResult.refundId,
         amountPaise: requestedAmountPaise,
@@ -934,33 +1079,48 @@ export class PaymentsService {
       };
     }
 
-    // Pending provider status handling
-    const updatedRefund = await this.refundsRepo.updateRefund(refundRecord._id, {
-      status: REFUND_STATUSES.PENDING,
-      providerRefundId: refundResult.refundId,
-    });
+    // Pending provider status handling inside transaction
+    const txPending = await this.repo.withTransaction(async (session) => {
+      const updatedRefund = await this.refundsRepo.updateRefund(
+        refundRecord._id,
+        {
+          status: REFUND_STATUSES.PENDING,
+          providerRefundId: refundResult.refundId,
+        },
+        session,
+      );
 
-    const updatedPayment = await this.repo.updatePayment(payment._id, {
-      status: PAYMENT_STATUSES.REFUND_PENDING,
-    });
+      const updatedPayment = await this.repo.updatePayment(
+        payment._id,
+        {
+          status: PAYMENT_STATUSES.REFUND_PENDING,
+        },
+        session,
+      );
 
-    await this.auditService.recordAdminAction({
-      actorAccountId: adminAccountId,
-      actorAccountType: 'ADMIN',
-      action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-      targetEntityId: payment._id,
-      targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
-      reason: 'Refund initiated and currently pending provider settlement',
-      beforeState: { status: payment.status },
-      afterState: {
-        status: PAYMENT_STATUSES.REFUND_PENDING,
-        refundId: refundResult.refundId,
-      },
+      await this.auditService.recordAdminAction(
+        {
+          actorAccountId: adminAccountId,
+          actorAccountType: 'ADMIN',
+          action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
+          targetEntityId: payment._id,
+          targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
+          reason: 'Refund initiated and currently pending provider settlement',
+          beforeState: { status: payment.status },
+          afterState: {
+            status: PAYMENT_STATUSES.REFUND_PENDING,
+            refundId: refundResult.refundId,
+          },
+        },
+        session,
+      );
+
+      return { updatedRefund, updatedPayment };
     });
 
     return {
-      refund: this.mapRefundToDto(updatedRefund || refundRecord),
-      payment: this.mapPaymentToDto(updatedPayment || payment),
+      refund: this.mapRefundToDto(txPending.updatedRefund || refundRecord),
+      payment: this.mapPaymentToDto(txPending.updatedPayment || payment),
       remainingRefundablePaise: Math.max(
         0,
         payment.amountPaise - (currentCumulative + requestedAmountPaise),

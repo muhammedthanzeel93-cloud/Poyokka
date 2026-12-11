@@ -427,4 +427,265 @@ describe('Notification Delivery Worker & Lifecycle (Day 26)', () => {
     assert.equal(repo.notifications.size, 0);
     assert.equal(repo.outbox.size, 0);
   });
+
+  it('8. Worker lifecycle: startPeriodicWorker is idempotent, avoids overlapping batches, and stopPeriodicWorker drains in-flight batch', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Refund settled',
+      idempotencyKey: 'evt_lifecycle_drain_8',
+    });
+
+    let resolvePush!: (value: PushDeliveryResult) => void;
+    let pushStarted = false;
+    let pushCallCount = 0;
+
+    const slowProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: () => {
+        pushCallCount++;
+        pushStarted = true;
+        return new Promise<PushDeliveryResult>((resolve) => {
+          resolvePush = resolve;
+        });
+      },
+    };
+
+    const lifecycleWorker = new NotificationDeliveryWorker(baseRepo, slowProvider, 'worker-lifecycle-test');
+
+    // Start periodic worker idempotently
+    const t1 = lifecycleWorker.startPeriodicWorker(20);
+    const t2 = lifecycleWorker.startPeriodicWorker(20);
+    assert.strictEqual(t1, t2);
+    assert.strictEqual(lifecycleWorker.isWorkerRunning(), true);
+
+    // Wait until interval triggers in-flight sendPush
+    while (!pushStarted) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Attempt overlapping batch while in-flight -> skipped immediately
+    const overlapRes = await lifecycleWorker.processPendingOutboxBatch(10);
+    assert.strictEqual(overlapRes.scannedCount, 0);
+    assert.strictEqual(pushCallCount, 1);
+
+    // Trigger graceful shutdown while push is still in-flight
+    let shutdownCompleted = false;
+    const stopPromise = lifecycleWorker.stopPeriodicWorker(2000).then(() => {
+      shutdownCompleted = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.strictEqual(shutdownCompleted, false, 'Shutdown must await in-flight batch drain');
+    assert.strictEqual(lifecycleWorker.isWorkerRunning(), false);
+
+    // Finish provider push -> DB acknowledgement completes cleanly before stop resolves
+    resolvePush({ success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] });
+    await stopPromise;
+    assert.strictEqual(shutdownCompleted, true);
+
+    const [outboxItem] = Array.from(baseRepo.inMemoryOutbox.values());
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+    assert.strictEqual(outboxItem.lockedAt, null);
+    assert.strictEqual(outboxItem.lockedBy, null);
+
+    // New batches after shutdown are rejected cleanly
+    const postStopRes = await lifecycleWorker.processPendingOutboxBatch(10);
+    assert.strictEqual(postStopRes.scannedCount, 0);
+  });
+
+  it('9. Stale lease recovery & lockedBy fencing: crashed worker lease recovered safely and late ack from stale owner rejected', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Lease recovery test',
+      idempotencyKey: 'evt_stale_lease_9',
+    });
+
+    const [outboxItem] = Array.from(baseRepo.inMemoryOutbox.values());
+    // Simulate crashed worker A that held a lock 60 seconds ago (> 30s leaseMs)
+    outboxItem.lockedAt = new Date(Date.now() - 60000);
+    outboxItem.lockedBy = 'crashed-worker-A';
+
+    const sentEventIds: string[] = [];
+    const trackingProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: async (params): Promise<PushDeliveryResult> => {
+        if (params.idempotencyKey) {
+          sentEventIds.push(params.idempotencyKey);
+        }
+        return { success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] };
+      },
+    };
+
+    const workerB = new NotificationDeliveryWorker(baseRepo, trackingProvider, 'worker-B');
+    const res = await workerB.processPendingOutboxBatch(10);
+
+    assert.strictEqual(res.scannedCount, 1);
+    assert.strictEqual(res.deliveredCount, 1);
+    assert.strictEqual(res.recoveredLeasesCount, 1);
+    assert.deepStrictEqual(sentEventIds, ['evt_stale_lease_9']);
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+
+    // Fencing check: stale worker A attempting late acknowledgement is rejected
+    outboxItem.status = NOTIFICATION_DELIVERY_STATUSES.PENDING;
+    outboxItem.lockedBy = 'worker-B';
+    const staleAckAllowed = await baseRepo.updateOutboxResultWithLeaseCheck(
+      outboxItem._id,
+      'crashed-worker-A',
+      { status: NOTIFICATION_DELIVERY_STATUSES.DEAD_LETTER },
+    );
+    assert.strictEqual(staleAckAllowed, false);
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+    assert.strictEqual(outboxItem.lockedBy, 'worker-B');
+  });
+
+  it('10. Concurrent worker claims: two distinct workers claim disjoint outbox records without double send', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    for (let i = 0; i < 4; i++) {
+      await baseService.publishEvent({
+        recipientAccountId: testRecipientId,
+        notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+        title: `Refund #${i}`,
+        body: `Body #${i}`,
+        idempotencyKey: `evt_concurrent_claim_${i}`,
+      });
+    }
+
+    const deliveredKeys: string[] = [];
+    const createTrackingProvider = (): INotificationProvider => ({
+      providerName: 'FCM',
+      sendPush: async (params): Promise<PushDeliveryResult> => {
+        await new Promise((r) => setTimeout(r, 15));
+        if (params.idempotencyKey) {
+          deliveredKeys.push(params.idempotencyKey);
+        }
+        return { success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] };
+      },
+    });
+
+    const worker1 = new NotificationDeliveryWorker(baseRepo, createTrackingProvider(), 'worker-conc-1');
+    const worker2 = new NotificationDeliveryWorker(baseRepo, createTrackingProvider(), 'worker-conc-2');
+
+    const [res1, res2] = await Promise.all([
+      worker1.processPendingOutboxBatch(10),
+      worker2.processPendingOutboxBatch(10),
+    ]);
+
+    assert.strictEqual(res1.deliveredCount + res2.deliveredCount, 4);
+    assert.strictEqual(deliveredKeys.length, 4);
+    assert.strictEqual(new Set(deliveredKeys).size, 4);
+  });
+
+  it('11. Provider success + acknowledgement failure: survives batch safely and retries under at-least-once semantics with stable eventId', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Ack failure recovery test',
+      idempotencyKey: 'evt_ack_fail_11',
+    });
+
+    const sendCalls: Array<{ eventId?: string; idempotencyKey?: string; notificationId?: string }> = [];
+    const trackingProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: async (params): Promise<PushDeliveryResult> => {
+        sendCalls.push({
+          eventId: params.data?.eventId,
+          idempotencyKey: params.idempotencyKey,
+          notificationId: params.notificationId,
+        });
+        return { success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] };
+      },
+    };
+
+    // Simulate transient DB acknowledgement failure after provider accepted push
+    const origAck = baseRepo.updateOutboxResultWithLeaseCheck.bind(baseRepo);
+    let failAck = true;
+    baseRepo.updateOutboxResultWithLeaseCheck = async (...args) => {
+      if (failAck) {
+        throw new Error('Simulated DB write timeout during delivery acknowledgement');
+      }
+      return origAck(...args);
+    };
+
+    const ackWorker = new NotificationDeliveryWorker(baseRepo, trackingProvider, 'worker-ack-test');
+
+    // Run 1: provider accepts push, DB ack throws -> batch survives without throwing, record remains PENDING
+    const res1 = await ackWorker.processPendingOutboxBatch(10);
+    assert.strictEqual(res1.scannedCount, 1);
+    assert.strictEqual(res1.deliveredCount, 0);
+    assert.strictEqual(res1.failedCount, 1);
+    assert.strictEqual(sendCalls.length, 1);
+    assert.strictEqual(sendCalls[0].eventId, 'evt_ack_fail_11');
+    assert.strictEqual(sendCalls[0].idempotencyKey, 'evt_ack_fail_11');
+
+    const [outboxItem] = Array.from(baseRepo.inMemoryOutbox.values());
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+
+    // Run 2: DB recovers and lease expired -> worker retries with IDENTICAL stable eventId and completes delivery
+    failAck = false;
+    const futureNow = new Date(Date.now() + 60000);
+    const res2 = await ackWorker.processPendingOutboxBatch(10, futureNow);
+    assert.strictEqual(res2.deliveredCount, 1);
+    assert.strictEqual(sendCalls.length, 2);
+    assert.strictEqual(sendCalls[1].eventId, 'evt_ack_fail_11');
+    assert.strictEqual(sendCalls[1].notificationId, sendCalls[0].notificationId);
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+  });
+
+  it('12. PAYMENT_REFUNDED respects paymentUpdates preference opt-out and duplicate idempotencyKey avoids orphan notifications', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+
+    // 1. Opt out of paymentUpdates
+    await baseRepo.updatePreferences(testRecipientId, { paymentUpdates: false });
+    const suppressed = await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Should be suppressed',
+      idempotencyKey: 'evt_refund_pref_optout_12',
+    });
+    assert.strictEqual(suppressed.scheduledOutbox, false);
+    assert.strictEqual(baseRepo.inMemoryNotifications.size, 0);
+    assert.strictEqual(baseRepo.inMemoryOutbox.size, 0);
+
+    // 2. Opt back in and verify duplicate idempotencyKey creates zero orphan Notification documents
+    await baseRepo.updatePreferences(testRecipientId, { paymentUpdates: true });
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'First publish',
+      idempotencyKey: 'evt_refund_no_orphan_12',
+    });
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed Duplicate',
+      body: 'Second publish',
+      idempotencyKey: 'evt_refund_no_orphan_12',
+    });
+
+    assert.strictEqual(baseRepo.inMemoryNotifications.size, 1);
+    assert.strictEqual(baseRepo.inMemoryOutbox.size, 1);
+  });
 });

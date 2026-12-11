@@ -495,6 +495,97 @@ export class WebhookService {
     return null;
   }
 
+  private validateRefundAndPaymentIdentity(
+    refund: IRefundLean,
+    payment: IPaymentLean,
+    providerRefundId: string,
+    providerPaymentId: string,
+    refundEntity: any,
+    paymentEntity: any,
+  ): { failureCode: string; status: string } | null {
+    // Check 1: Provider Refund ID match (if already recorded)
+    if (refund.providerRefundId && refund.providerRefundId !== providerRefundId) {
+      return {
+        failureCode: 'REFUND_PROVIDER_ID_MISMATCH',
+        status: 'REFUND_PROVIDER_ID_MISMATCH',
+      };
+    }
+
+    // Check 2: Incoming providerPaymentId matches local refund's providerPaymentId
+    if (!refund.providerPaymentId || refund.providerPaymentId !== providerPaymentId) {
+      return {
+        failureCode: 'REFUND_PROVIDER_PAYMENT_ID_MISMATCH',
+        status: 'PAYMENT_MISMATCH',
+      };
+    }
+
+    // Check 3: Local refund paymentId matches the resolved local payment _id
+    if (refund.paymentId.toString() !== payment._id.toString()) {
+      return {
+        failureCode: 'REFUND_PAYMENT_ID_MISMATCH',
+        status: 'REFUND_PAYMENT_ID_MISMATCH',
+      };
+    }
+
+    // Check 4: Local payment providerPaymentId exists and matches incoming providerPaymentId
+    if (!payment.providerPaymentId || payment.providerPaymentId !== providerPaymentId) {
+      return {
+        failureCode: 'PAYMENT_PROVIDER_PAYMENT_ID_MISMATCH',
+        status: 'PAYMENT_MISMATCH',
+      };
+    }
+
+    // Check 5: Cross-entity booking and account binding integrity
+    if (refund.bookingId.toString() !== payment.bookingId.toString()) {
+      return {
+        failureCode: 'REFUND_BOOKING_ID_MISMATCH',
+        status: 'REFUND_BOOKING_ID_MISMATCH',
+      };
+    }
+    if (refund.touristAccountId.toString() !== payment.touristAccountId.toString()) {
+      return {
+        failureCode: 'REFUND_ACCOUNT_ID_MISMATCH',
+        status: 'REFUND_ACCOUNT_ID_MISMATCH',
+      };
+    }
+
+    // Check 6: Refund amount matches exactly in integer paise
+    if (refundEntity?.amount === undefined || refundEntity.amount !== refund.amountPaise) {
+      return {
+        failureCode: 'REFUND_AMOUNT_MISMATCH',
+        status: 'AMOUNT_MISMATCH',
+      };
+    }
+
+    // Check 7: Currency matches exactly across webhook, refund, and payment
+    const webhookCurrency = refundEntity?.currency || paymentEntity?.currency;
+    if (
+      !webhookCurrency ||
+      !refund.currency ||
+      !payment.currency ||
+      webhookCurrency.toUpperCase() !== refund.currency.toUpperCase() ||
+      refund.currency.toUpperCase() !== payment.currency.toUpperCase()
+    ) {
+      return {
+        failureCode: 'REFUND_CURRENCY_MISMATCH',
+        status: 'CURRENCY_MISMATCH',
+      };
+    }
+
+    // Check 8: Refund provider and payment provider match RAZORPAY
+    if (
+      refund.provider !== PAYMENT_PROVIDERS.RAZORPAY ||
+      payment.provider !== PAYMENT_PROVIDERS.RAZORPAY
+    ) {
+      return {
+        failureCode: 'PAYMENT_PROVIDER_MISMATCH',
+        status: 'PAYMENT_PROVIDER_MISMATCH',
+      };
+    }
+
+    return null;
+  }
+
   private async handleRefundProcessed(
     payload: any,
     providerEventId: string,
@@ -554,119 +645,26 @@ export class WebhookService {
       };
     }
 
-    // 3. Strict 7-Point Identity Validation
-    // Check 1: Provider Refund ID match (if already recorded)
-    if (refund.providerRefundId && refund.providerRefundId !== providerRefundId) {
+    // 3. Pre-transaction Identity Validation
+    const preIdentityErr = this.validateRefundAndPaymentIdentity(
+      refund,
+      payment,
+      providerRefundId,
+      providerPaymentId,
+      refundEntity,
+      paymentEntity,
+    );
+    if (preIdentityErr) {
       await this.repo.updateWebhookEventStatus(
         webhookEventRecord._id,
         PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PROVIDER_ID_MISMATCH',
+        preIdentityErr.failureCode,
       );
       return {
         received: true,
         event: payload.event,
         eventId: providerEventId,
-        status: 'REFUND_PROVIDER_ID_MISMATCH',
-      };
-    }
-
-    // Check 2: Incoming providerPaymentId matches local refund's providerPaymentId
-    if (!refund.providerPaymentId || refund.providerPaymentId !== providerPaymentId) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PROVIDER_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_MISMATCH',
-      };
-    }
-
-    // Check 3: Local refund paymentId matches the resolved local payment _id
-    if (refund.paymentId.toString() !== payment._id.toString()) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'REFUND_PAYMENT_ID_MISMATCH',
-      };
-    }
-
-    // Check 4: Local payment providerPaymentId exists and matches incoming providerPaymentId
-    if (!payment.providerPaymentId || payment.providerPaymentId !== providerPaymentId) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'PAYMENT_PROVIDER_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_MISMATCH',
-      };
-    }
-
-    // Check 5: Refund amount matches exactly in integer paise
-    if (refundEntity?.amount === undefined || refundEntity.amount !== refund.amountPaise) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_AMOUNT_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'AMOUNT_MISMATCH',
-      };
-    }
-
-    // Check 6: Currency matches exactly
-    const webhookCurrency = refundEntity?.currency || paymentEntity?.currency;
-    if (
-      !webhookCurrency ||
-      !refund.currency ||
-      !payment.currency ||
-      webhookCurrency.toUpperCase() !== refund.currency.toUpperCase() ||
-      refund.currency.toUpperCase() !== payment.currency.toUpperCase()
-    ) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_CURRENCY_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'CURRENCY_MISMATCH',
-      };
-    }
-
-    // Check 7: Refund provider and payment provider match RAZORPAY
-    if (
-      refund.provider !== PAYMENT_PROVIDERS.RAZORPAY ||
-      payment.provider !== PAYMENT_PROVIDERS.RAZORPAY
-    ) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'PAYMENT_PROVIDER_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_PROVIDER_MISMATCH',
+        status: preIdentityErr.status,
       };
     }
 
@@ -705,11 +703,34 @@ export class WebhookService {
     // 5. Execute Multi-Document ACID Transaction
     try {
       await this.repo.withTransaction(async (session) => {
-        // Re-read and verify refund state within transaction session
+        // Re-read BOTH refund and payment inside the transaction snapshot
         const currentRefund = await this.refundsRepo.findRefundById(refund._id, session);
         if (!currentRefund) {
           throw new ConflictError('Refund record disappeared during transaction', 'REFUND_NOT_FOUND');
         }
+        const currentPayment = await this.repo.findPaymentById(currentRefund.paymentId, session);
+        if (!currentPayment) {
+          throw new ConflictError('Payment record disappeared during transaction', 'PAYMENT_NOT_FOUND');
+        }
+
+        // Revalidate identity inside the active transaction snapshot to eliminate TOCTOU races
+        const txIdentityErr = this.validateRefundAndPaymentIdentity(
+          currentRefund,
+          currentPayment,
+          providerRefundId,
+          providerPaymentId,
+          refundEntity,
+          paymentEntity,
+        );
+        if (txIdentityErr) {
+          const err = new ConflictError(
+            `Payment identity revalidation failed inside transaction: ${txIdentityErr.failureCode}`,
+            txIdentityErr.failureCode,
+          ) as ConflictError & { identityStatus?: string };
+          err.identityStatus = txIdentityErr.status;
+          throw err;
+        }
+
         if (currentRefund.status === REFUND_STATUSES.PROCESSED) {
           throw new ConflictError('Refund already processed in concurrent transaction', 'ALREADY_PROCESSED');
         }
@@ -722,11 +743,11 @@ export class WebhookService {
 
         // 5a. Atomic Refund State Transition
         const updated = await this.refundsRepo.transitionRefundStatus(
-          refund._id,
+          currentRefund._id,
           [REFUND_STATUSES.PENDING, REFUND_STATUSES.PROCESSING],
           REFUND_STATUSES.PROCESSED,
           {
-            providerRefundId: providerRefundId || refund.providerRefundId,
+            providerRefundId: providerRefundId || currentRefund.providerRefundId,
             processedAt,
           },
           session,
@@ -741,10 +762,10 @@ export class WebhookService {
 
         // 5b. Atomic Payment Balance Settlement
         const settled = await this.repo.settleRefundBalance(
-          payment._id,
-          refund.amountPaise,
-          providerRefundId || refund._id.toString(),
-          refund.reason,
+          currentPayment._id,
+          currentRefund.amountPaise,
+          providerRefundId || currentRefund._id.toString(),
+          currentRefund.reason,
           session,
         );
 
@@ -754,11 +775,11 @@ export class WebhookService {
 
         const isFully =
           settled.status === PAYMENT_STATUSES.REFUNDED ||
-          (settled.cumulativeRefundedPaise || 0) >= payment.amountPaise;
+          (settled.cumulativeRefundedPaise || 0) >= currentPayment.amountPaise;
 
         // 5c. Booking & Inventory Safety (Full Refund Only - Session-Consistent Reads)
         if (isFully) {
-          const booking = await this.bookingsRepo.findBookingById(payment.bookingId, session);
+          const booking = await this.bookingsRepo.findBookingById(currentPayment.bookingId, session);
           if (
             booking &&
             booking.status !== BOOKING_STATUSES.CANCELLED &&
@@ -771,9 +792,9 @@ export class WebhookService {
             );
 
             // Zero phantom inventory check: only release hold if hold was CONSUMED
-            const hold = await this.bookingsRepo.findHoldById(payment.holdId, session);
+            const hold = await this.bookingsRepo.findHoldById(currentPayment.holdId, session);
             if (hold && hold.status === INVENTORY_HOLD_STATUSES.CONSUMED) {
-              await this.bookingsRepo.releaseHold(payment.holdId, undefined, session, true);
+              await this.bookingsRepo.releaseHold(currentPayment.holdId, undefined, session, true);
             }
           }
         }
@@ -781,43 +802,43 @@ export class WebhookService {
         // 5d. Immutable Audit Logging (Durable inside Transaction Session)
         await this.auditService.recordAdminAction(
           {
-            actorAccountId: payment.touristAccountId,
+            actorAccountId: currentPayment.touristAccountId,
             actorAccountType: 'TOURIST',
             action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-            targetEntityId: payment._id,
+            targetEntityId: currentPayment._id,
             targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
-            reason: refund.reason || 'Refund processed via Razorpay webhook',
+            reason: currentRefund.reason || 'Refund processed via Razorpay webhook',
             beforeState: {
-              refundStatus: refund.status,
-              paymentStatus: payment.status,
-              cumulativeRefundedPaise: payment.cumulativeRefundedPaise,
+              refundStatus: currentRefund.status,
+              paymentStatus: currentPayment.status,
+              cumulativeRefundedPaise: currentPayment.cumulativeRefundedPaise,
             },
             afterState: {
               refundStatus: REFUND_STATUSES.PROCESSED,
               paymentStatus: settled.status,
-              providerRefundId: providerRefundId || refund.providerRefundId,
+              providerRefundId: providerRefundId || currentRefund.providerRefundId,
               cumulativeRefundedPaise: settled.cumulativeRefundedPaise,
             },
           },
           session,
         );
 
-        // 5e. Durable Transactional Outbox Notification Persistence
+        // 5e. Durable Transactional Outbox Notification Persistence (session passed to pref reads too)
         await this.notifService.publishEvent(
           {
-            recipientAccountId: payment.touristAccountId.toString(),
+            recipientAccountId: currentPayment.touristAccountId.toString(),
             notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
             title: 'Refund Processed',
-            body: `A refund of ₹${(refund.amountPaise / 100).toFixed(2)} for payment ${payment.paymentReference} has been processed to your original payment method.`,
+            body: `A refund of ₹${(currentRefund.amountPaise / 100).toFixed(2)} for payment ${currentPayment.paymentReference} has been processed to your original payment method.`,
             dataPayload: {
               route: 'booking_details',
-              bookingId: payment.bookingId.toString(),
-              paymentId: payment._id.toString(),
-              refundId: providerRefundId || refund._id.toString(),
+              bookingId: currentPayment.bookingId.toString(),
+              paymentId: currentPayment._id.toString(),
+              refundId: providerRefundId || currentRefund._id.toString(),
             },
             relatedResourceType: 'PAYMENT',
-            relatedResourceId: payment._id.toString(),
-            idempotencyKey: `evt_rfnd_proc_${refund._id.toString()}`,
+            relatedResourceId: currentPayment._id.toString(),
+            idempotencyKey: `evt_rfnd_proc_${currentRefund._id.toString()}`,
           },
           session,
         );
@@ -856,21 +877,23 @@ export class WebhookService {
         txError?.code === 'CONCURRENT_TRANSITION_CONFLICT' ||
         txError?.code === 'INSUFFICIENT_PENDING_REFUND_BALANCE' ||
         txError?.code === 'EXCESS_CUMULATIVE_REFUND' ||
-        txError?.code === 'REFUND_INVALID_STATE'
+        txError?.code === 'REFUND_INVALID_STATE' ||
+        txError?.identityStatus
       ) {
-        // Check if concurrent thread already processed it
-        const current = await this.refundsRepo.findRefundById(refund._id);
-        if (current?.status === REFUND_STATUSES.PROCESSED) {
-          await this.repo.updateWebhookEventStatus(
-            webhookEventRecord._id,
-            PAYMENT_WEBHOOK_STATUSES.PROCESSED,
-          );
-          return {
-            received: true,
-            event: payload.event,
-            eventId: providerEventId,
-            status: 'ALREADY_PROCESSED',
-          };
+        if (!txError?.identityStatus) {
+          const current = await this.refundsRepo.findRefundById(refund._id);
+          if (current?.status === REFUND_STATUSES.PROCESSED) {
+            await this.repo.updateWebhookEventStatus(
+              webhookEventRecord._id,
+              PAYMENT_WEBHOOK_STATUSES.PROCESSED,
+            );
+            return {
+              received: true,
+              event: payload.event,
+              eventId: providerEventId,
+              status: 'ALREADY_PROCESSED',
+            };
+          }
         }
 
         await this.repo.updateWebhookEventStatus(
@@ -882,7 +905,7 @@ export class WebhookService {
           received: true,
           event: payload.event,
           eventId: providerEventId,
-          status: 'CONFLICT',
+          status: txError?.identityStatus || 'CONFLICT',
         };
       }
 
@@ -964,118 +987,26 @@ export class WebhookService {
       };
     }
 
-    // 3. Strict 7-Point Identity Validation
-    // Check 1: Provider Refund ID match (if already recorded)
-    if (refund.providerRefundId && refund.providerRefundId !== providerRefundId) {
+    // 3. Pre-transaction Identity Validation
+    const preIdentityErr = this.validateRefundAndPaymentIdentity(
+      refund,
+      payment,
+      providerRefundId,
+      providerPaymentId,
+      refundEntity,
+      paymentEntity,
+    );
+    if (preIdentityErr) {
       await this.repo.updateWebhookEventStatus(
         webhookEventRecord._id,
         PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PROVIDER_ID_MISMATCH',
+        preIdentityErr.failureCode,
       );
       return {
         received: true,
         event: payload.event,
         eventId: providerEventId,
-        status: 'REFUND_PROVIDER_ID_MISMATCH',
-      };
-    }
-
-    // Check 2: Incoming providerPaymentId matches local refund's providerPaymentId
-    if (!refund.providerPaymentId || refund.providerPaymentId !== providerPaymentId) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PROVIDER_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_MISMATCH',
-      };
-    }
-
-    // Check 3: Local refund paymentId matches the resolved local payment _id
-    if (refund.paymentId.toString() !== payment._id.toString()) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'REFUND_PAYMENT_ID_MISMATCH',
-      };
-    }
-
-    // Check 4: Local payment providerPaymentId exists and matches incoming providerPaymentId
-    if (!payment.providerPaymentId || payment.providerPaymentId !== providerPaymentId) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'PAYMENT_PROVIDER_PAYMENT_ID_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_MISMATCH',
-      };
-    }
-
-    // Check 5: Refund amount matches exactly in integer paise
-    if (refundEntity?.amount !== undefined && refundEntity.amount !== refund.amountPaise) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_AMOUNT_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'AMOUNT_MISMATCH',
-      };
-    }
-
-    const webhookCurrency = refundEntity?.currency || paymentEntity?.currency;
-    if (
-      !webhookCurrency ||
-      !refund.currency ||
-      !payment.currency ||
-      webhookCurrency.toUpperCase() !== refund.currency.toUpperCase() ||
-      refund.currency.toUpperCase() !== payment.currency.toUpperCase()
-    ) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'REFUND_CURRENCY_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'CURRENCY_MISMATCH',
-      };
-    }
-
-    // Check 7: Refund provider and payment provider match RAZORPAY
-    if (
-      refund.provider !== PAYMENT_PROVIDERS.RAZORPAY ||
-      payment.provider !== PAYMENT_PROVIDERS.RAZORPAY
-    ) {
-      await this.repo.updateWebhookEventStatus(
-        webhookEventRecord._id,
-        PAYMENT_WEBHOOK_STATUSES.FAILED,
-        'PAYMENT_PROVIDER_MISMATCH',
-      );
-      return {
-        received: true,
-        event: payload.event,
-        eventId: providerEventId,
-        status: 'PAYMENT_PROVIDER_MISMATCH',
+        status: preIdentityErr.status,
       };
     }
 
@@ -1114,11 +1045,34 @@ export class WebhookService {
     // 5. Execute Multi-Document ACID Transaction
     try {
       await this.repo.withTransaction(async (session) => {
-        // Re-read and verify refund state within transaction session
+        // Re-read BOTH refund and payment inside the transaction snapshot
         const currentRefund = await this.refundsRepo.findRefundById(refund._id, session);
         if (!currentRefund) {
           throw new ConflictError('Refund record disappeared during transaction', 'REFUND_NOT_FOUND');
         }
+        const currentPayment = await this.repo.findPaymentById(currentRefund.paymentId, session);
+        if (!currentPayment) {
+          throw new ConflictError('Payment record disappeared during transaction', 'PAYMENT_NOT_FOUND');
+        }
+
+        // Revalidate identity inside the active transaction snapshot to eliminate TOCTOU races
+        const txIdentityErr = this.validateRefundAndPaymentIdentity(
+          currentRefund,
+          currentPayment,
+          providerRefundId,
+          providerPaymentId,
+          refundEntity,
+          paymentEntity,
+        );
+        if (txIdentityErr) {
+          const err = new ConflictError(
+            `Payment identity revalidation failed inside transaction: ${txIdentityErr.failureCode}`,
+            txIdentityErr.failureCode,
+          ) as ConflictError & { identityStatus?: string };
+          err.identityStatus = txIdentityErr.status;
+          throw err;
+        }
+
         if (currentRefund.status === REFUND_STATUSES.FAILED) {
           throw new ConflictError('Refund already failed in concurrent transaction', 'ALREADY_FAILED');
         }
@@ -1134,7 +1088,7 @@ export class WebhookService {
 
         // 5a. Atomic Refund State Transition
         const updated = await this.refundsRepo.transitionRefundStatus(
-          refund._id,
+          currentRefund._id,
           [REFUND_STATUSES.PENDING, REFUND_STATUSES.PROCESSING],
           REFUND_STATUSES.FAILED,
           {
@@ -1153,8 +1107,8 @@ export class WebhookService {
 
         // 5b. Atomic Payment Balance Release
         const released = await this.repo.releaseRefundBalance(
-          payment._id,
-          refund.amountPaise,
+          currentPayment._id,
+          currentRefund.amountPaise,
           session,
         );
 
@@ -1165,15 +1119,15 @@ export class WebhookService {
         // 5c. Immutable Audit Logging (Durable inside Transaction Session)
         await this.auditService.recordAdminAction(
           {
-            actorAccountId: payment.touristAccountId,
+            actorAccountId: currentPayment.touristAccountId,
             actorAccountType: 'TOURIST',
             action: ADMIN_AUDIT_ACTIONS.PAYMENT_REFUNDED,
-            targetEntityId: payment._id,
+            targetEntityId: currentPayment._id,
             targetEntityType: AUDIT_TARGET_ENTITY_TYPES.PAYMENT,
             reason: `Refund failed via Razorpay webhook: ${failureCode} - ${failureDescription}`,
             beforeState: {
-              refundStatus: refund.status,
-              paymentStatus: payment.status,
+              refundStatus: currentRefund.status,
+              paymentStatus: currentPayment.status,
             },
             afterState: {
               refundStatus: REFUND_STATUSES.FAILED,
@@ -1184,23 +1138,23 @@ export class WebhookService {
           session,
         );
 
-        // 5d. Durable Transactional Outbox Notification Persistence
+        // 5d. Durable Transactional Outbox Notification Persistence (session passed to pref reads too)
         await this.notifService.publishEvent(
           {
-            recipientAccountId: payment.touristAccountId.toString(),
+            recipientAccountId: currentPayment.touristAccountId.toString(),
             notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
             title: 'Refund Failed',
-            body: `The refund of ₹${(refund.amountPaise / 100).toFixed(2)} for payment ${payment.paymentReference} could not be processed. Our support team has been notified.`,
+            body: `The refund of ₹${(currentRefund.amountPaise / 100).toFixed(2)} for payment ${currentPayment.paymentReference} could not be processed. Our support team has been notified.`,
             dataPayload: {
               route: 'booking_details',
-              bookingId: payment.bookingId.toString(),
-              paymentId: payment._id.toString(),
-              refundId: refund._id.toString(),
+              bookingId: currentPayment.bookingId.toString(),
+              paymentId: currentPayment._id.toString(),
+              refundId: currentRefund._id.toString(),
               failureCode,
             },
             relatedResourceType: 'PAYMENT',
-            relatedResourceId: payment._id.toString(),
-            idempotencyKey: `evt_rfnd_fail_${refund._id.toString()}`,
+            relatedResourceId: currentPayment._id.toString(),
+            idempotencyKey: `evt_rfnd_fail_${currentRefund._id.toString()}`,
           },
           session,
         );
@@ -1238,21 +1192,23 @@ export class WebhookService {
         txError?.code === 'CONCURRENT_TRANSITION_CONFLICT' ||
         txError?.code === 'CANNOT_FAIL_PROCESSED_REFUND' ||
         txError?.code === 'INSUFFICIENT_PENDING_REFUND_BALANCE' ||
-        txError?.code === 'REFUND_INVALID_STATE'
+        txError?.code === 'REFUND_INVALID_STATE' ||
+        txError?.identityStatus
       ) {
-        // Check if concurrent thread already failed it
-        const current = await this.refundsRepo.findRefundById(refund._id);
-        if (current?.status === REFUND_STATUSES.FAILED) {
-          await this.repo.updateWebhookEventStatus(
-            webhookEventRecord._id,
-            PAYMENT_WEBHOOK_STATUSES.PROCESSED,
-          );
-          return {
-            received: true,
-            event: payload.event,
-            eventId: providerEventId,
-            status: 'ALREADY_FAILED',
-          };
+        if (!txError?.identityStatus) {
+          const current = await this.refundsRepo.findRefundById(refund._id);
+          if (current?.status === REFUND_STATUSES.FAILED) {
+            await this.repo.updateWebhookEventStatus(
+              webhookEventRecord._id,
+              PAYMENT_WEBHOOK_STATUSES.PROCESSED,
+            );
+            return {
+              received: true,
+              event: payload.event,
+              eventId: providerEventId,
+              status: 'ALREADY_FAILED',
+            };
+          }
         }
 
         await this.repo.updateWebhookEventStatus(
@@ -1264,7 +1220,7 @@ export class WebhookService {
           received: true,
           event: payload.event,
           eventId: providerEventId,
-          status: 'CONFLICT',
+          status: txError?.identityStatus || 'CONFLICT',
         };
       }
 
