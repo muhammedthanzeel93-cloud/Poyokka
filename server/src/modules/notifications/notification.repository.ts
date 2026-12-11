@@ -617,8 +617,8 @@ export class NotificationRepository {
   }
 
   /**
-   * Fenced outbox acknowledgement: succeeds only if the caller still owns the lease (lockedBy).
-   * Prevents a slow worker whose lease expired from overwriting a newer worker's state.
+   * Fenced outbox acknowledgement: succeeds only if the caller still owns the lease (lockedBy, and lockedAt if provided).
+   * Prevents a slow or restarted worker whose lease expired from overwriting a newer worker's state.
    */
   public async updateOutboxResultWithLeaseCheck(
     outboxId: Types.ObjectId,
@@ -632,10 +632,17 @@ export class NotificationRepository {
       lockedAt?: Date | null;
       lockedBy?: string | null;
     },
+    expectedLockedAt?: Date | null,
   ): Promise<boolean> {
     if (mongoose.connection.readyState !== 1) {
       const doc = this.inMemoryOutbox.get(outboxId.toString());
       if (!doc || doc.lockedBy !== expectedLockedBy) {
+        return false;
+      }
+      if (
+        expectedLockedAt &&
+        (!doc.lockedAt || new Date(doc.lockedAt).getTime() !== new Date(expectedLockedAt).getTime())
+      ) {
         return false;
       }
       Object.assign(doc, updates, {
@@ -645,8 +652,16 @@ export class NotificationRepository {
       return true;
     }
 
+    const filter: Record<string, unknown> = {
+      _id: outboxId,
+      lockedBy: expectedLockedBy,
+    };
+    if (expectedLockedAt) {
+      filter.lockedAt = expectedLockedAt;
+    }
+
     const res = await this.outboxModel.updateOne(
-      { _id: outboxId, lockedBy: expectedLockedBy },
+      filter,
       {
         $set: {
           status: updates.status,

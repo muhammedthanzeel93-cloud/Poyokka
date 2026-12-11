@@ -83,6 +83,8 @@ export const NotificationCenterScreen: React.FC = () => {
         return { icon: '🚨', bg: '#FEE2E2' };
       case 'PAYMENT_RECONCILIATION_REQUIRED':
         return { icon: '⏳', bg: '#FEF3C7' };
+      case 'PAYMENT_REFUNDED':
+        return { icon: '💸', bg: '#D1FAE5' };
       case 'SOCIAL_NEW_FOLLOWER':
         return { icon: '👥', bg: '#DBEAFE' };
       case 'SOCIAL_COMMENT':

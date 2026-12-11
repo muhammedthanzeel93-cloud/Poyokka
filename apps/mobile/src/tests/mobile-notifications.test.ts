@@ -6,7 +6,10 @@ import assert from 'node:assert/strict';
 import test, { describe, beforeEach, afterEach } from 'node:test';
 import { api } from '../services/api';
 import { authService } from '../services/auth.service';
-import { mobileNotificationService } from '../services/notification.service';
+import {
+  MobileNotificationService,
+  mobileNotificationService,
+} from '../services/notification.service';
 import { secureStorage } from '../services/secure-storage';
 import { NOTIFICATION_TYPES } from '@kerala-tourism/constants';
 
@@ -15,6 +18,7 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
 
   beforeEach(() => {
     secureStorage.resetForTesting();
+    mobileNotificationService.resetDeduplicationCacheForTesting();
     mobileNotificationService.setMockToken(null);
     mobileNotificationService.setPermissionStatusForTesting('undetermined');
     authService.setSessionForTesting('valid_mobile_jwt', {
@@ -334,5 +338,129 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     // 4. Corrupted or unknown notification falls back to NotificationCenter
     const target4 = await mobileNotificationService.resolveDeepLinkTarget(undefined);
     assert.equal(target4.screen, 'NotificationCenter');
+  });
+
+  test('7. Client-side eventId deduplication suppresses duplicate deliveries while preserving distinct events', async () => {
+    const displayed: string[] = [];
+
+    const first = await mobileNotificationService.ingestIncomingNotification(
+      {
+        title: 'Refund Processed',
+        body: '₹5000.00 refunded',
+        data: { eventId: 'evt_rfnd_proc_001', notificationId: 'notif_001' },
+      },
+      (p) => {
+        displayed.push(`${p.title}:${p.data?.eventId}`);
+      },
+    );
+    assert.equal(first.accepted, true);
+    assert.equal(first.deduplicated, false);
+
+    // Duplicate retry delivery with identical eventId -> suppressed cleanly
+    const dup = await mobileNotificationService.ingestIncomingNotification(
+      {
+        title: 'Refund Processed',
+        body: '₹5000.00 refunded',
+        data: { eventId: 'evt_rfnd_proc_001', notificationId: 'notif_001' },
+      },
+      (p) => {
+        displayed.push(`${p.title}:${p.data?.eventId}`);
+      },
+    );
+    assert.equal(dup.accepted, false);
+    assert.equal(dup.deduplicated, true);
+
+    // Distinct eventId -> accepted and displayed
+    const second = await mobileNotificationService.ingestIncomingNotification(
+      {
+        title: 'Partial Refund Processed',
+        body: '₹2000.00 refunded',
+        data: { eventId: 'evt_rfnd_proc_002', notificationId: 'notif_002' },
+      },
+      (p) => {
+        displayed.push(`${p.title}:${p.data?.eventId}`);
+      },
+    );
+    assert.equal(second.accepted, true);
+    assert.equal(second.deduplicated, false);
+
+    assert.deepEqual(displayed, [
+      'Refund Processed:evt_rfnd_proc_001',
+      'Partial Refund Processed:evt_rfnd_proc_002',
+    ]);
+  });
+
+  test('8. Durable deduplication persists across simulated app restart via secureStorage', async () => {
+    const displayedBeforeRestart: string[] = [];
+    const displayedAfterRestart: string[] = [];
+
+    const svcBeforeRestart = new MobileNotificationService();
+    const res1 = await svcBeforeRestart.ingestIncomingNotification(
+      {
+        title: 'Refund Processed',
+        body: '₹5000.00 refunded',
+        data: { eventId: 'evt_restart_persist_99' },
+      },
+      (p) => {
+        displayedBeforeRestart.push(p.data?.eventId || '');
+      },
+    );
+    assert.equal(res1.accepted, true);
+    assert.equal(displayedBeforeRestart.length, 1);
+
+    // Simulate cold app restart: instantiate a brand-new MobileNotificationService with empty in-memory cache
+    const svcAfterRestart = new MobileNotificationService();
+    const resDupAfterRestart = await svcAfterRestart.ingestIncomingNotification(
+      {
+        title: 'Refund Processed',
+        body: '₹5000.00 refunded',
+        data: { eventId: 'evt_restart_persist_99' },
+      },
+      (p) => {
+        displayedAfterRestart.push(p.data?.eventId || '');
+      },
+    );
+    assert.equal(resDupAfterRestart.accepted, false);
+    assert.equal(resDupAfterRestart.deduplicated, true);
+    assert.equal(displayedAfterRestart.length, 0);
+
+    // Distinct event after restart still displays normally
+    const resNewAfterRestart = await svcAfterRestart.ingestIncomingNotification(
+      {
+        title: 'Booking Confirmed',
+        body: 'Enjoy your trip',
+        data: { eventId: 'evt_restart_new_100' },
+      },
+      (p) => {
+        displayedAfterRestart.push(p.data?.eventId || '');
+      },
+    );
+    assert.equal(resNewAfterRestart.accepted, true);
+    assert.deepEqual(displayedAfterRestart, ['evt_restart_new_100']);
+  });
+
+  test('9. Unkeyed notifications (missing eventId / notificationId / messageId) are passed through safely without false suppression', async () => {
+    let displayCount = 0;
+
+    const r1 = await mobileNotificationService.ingestIncomingNotification(
+      { title: 'General Alert 1', body: 'Message 1' },
+      () => {
+        displayCount++;
+      },
+    );
+    const r2 = await mobileNotificationService.ingestIncomingNotification(
+      { title: 'General Alert 2', body: 'Message 2', data: { route: 'explore' } },
+      () => {
+        displayCount++;
+      },
+    );
+
+    assert.equal(r1.accepted, true);
+    assert.equal(r1.deduplicated, false);
+    assert.equal(r1.dedupKey, null);
+    assert.equal(r2.accepted, true);
+    assert.equal(r2.deduplicated, false);
+    assert.equal(r2.dedupKey, null);
+    assert.equal(displayCount, 2);
   });
 });

@@ -9,6 +9,11 @@ import { authService } from '../services/auth.service';
 import { bookingService } from '../services/booking.service';
 import { secureStorage } from '../services/secure-storage';
 
+const formatUtcDateOffset = (daysFromToday: number, baseDate: Date = new Date()): string => {
+  const dt = new Date(Date.UTC(baseDate.getUTCFullYear(), baseDate.getUTCMonth(), baseDate.getUTCDate() + daysFromToday));
+  return dt.toISOString().split('T')[0];
+};
+
 describe('Mobile Booking & Inventory Hold Suite', () => {
   const originalFetch = global.fetch;
 
@@ -27,28 +32,44 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
   });
 
   test('1. Date Boundary Validation Rules', () => {
-    // Past check-in
-    const pastCheck = bookingService.validateDateRange('2020-01-01', '2020-01-05');
+    const fixedClock = new Date('2026-11-20T00:00:00Z');
+
+    // Past check-in (against fixed clock and live clock)
+    const pastCheck = bookingService.validateDateRange('2020-01-01', '2020-01-05', fixedClock);
     assert.equal(pastCheck.isValid, false);
     assert.match(pastCheck.error || '', /past/i);
 
-    // Check-out before check-in
-    const invertedDates = bookingService.validateDateRange('2026-12-10', '2026-12-05');
+    // Check-out before check-in (deterministic fixed clock)
+    const invertedDates = bookingService.validateDateRange('2026-12-10', '2026-12-05', fixedClock);
     assert.equal(invertedDates.isValid, false);
     assert.match(invertedDates.error || '', /after/i);
 
-    // Exceeding 30 nights max
-    const tooLong = bookingService.validateDateRange('2026-12-01', '2027-01-15');
+    // Exceeding 30 nights max (deterministic fixed clock)
+    const tooLong = bookingService.validateDateRange('2026-12-01', '2027-01-15', fixedClock);
     assert.equal(tooLong.isValid, false);
     assert.match(tooLong.error || '', /30 nights/i);
 
-    // Valid 3-night stay
-    const valid = bookingService.validateDateRange('2026-12-10', '2026-12-13');
+    // Valid 3-night stay (deterministic fixed clock)
+    const valid = bookingService.validateDateRange('2026-12-10', '2026-12-13', fixedClock);
     assert.equal(valid.isValid, true);
     assert.equal(valid.nights, 3);
+
+    // Live wall-clock validation with relative future dates
+    const relCheckIn = formatUtcDateOffset(5);
+    const relCheckOut = formatUtcDateOffset(8);
+    const liveValid = bookingService.validateDateRange(relCheckIn, relCheckOut);
+    assert.equal(liveValid.isValid, true);
+    assert.equal(liveValid.nights, 3);
+
+    const liveInverted = bookingService.validateDateRange(relCheckOut, relCheckIn);
+    assert.equal(liveInverted.isValid, false);
+    assert.match(liveInverted.error || '', /after/i);
   });
 
   test('2. Availability Check - Returns Server-Authoritative Available Units', async () => {
+    const checkIn = formatUtcDateOffset(5);
+    const checkOut = formatUtcDateOffset(7);
+
     global.fetch = async (url: any) => {
       assert.match(String(url), /\/api\/v1\/properties\/prop_123\/availability/);
       return {
@@ -59,8 +80,8 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
           data: {
             propertyId: 'prop_123',
             propertyName: 'Vythiri Rainforest Retreat',
-            checkIn: '2026-12-10',
-            checkOut: '2026-12-12',
+            checkIn,
+            checkOut,
             nightsCount: 2,
             availableRoomTypes: [
               {
@@ -81,8 +102,8 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
     };
 
     const res = await bookingService.checkAvailability('prop_123', {
-      checkIn: '2026-12-10',
-      checkOut: '2026-12-12',
+      checkIn,
+      checkOut,
       rooms: 1,
     });
 
@@ -95,6 +116,8 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
   test('3. Hold Creation - Transmits Idempotency-Key and Returns 15-Minute Countdown', async () => {
     let capturedIdempotencyKey: string | null = null;
     let capturedAuth: string | null = null;
+    const checkInDate = formatUtcDateOffset(5);
+    const checkOutDate = formatUtcDateOffset(7);
 
     global.fetch = async (_url: any, init: any) => {
       capturedIdempotencyKey = init.headers['Idempotency-Key'];
@@ -110,8 +133,8 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
               id: 'book_123',
               bookingReference: 'KL-B2C4-9988',
               status: 'AWAITING_PAYMENT',
-              checkInDate: '2026-12-10',
-              checkOutDate: '2026-12-12',
+              checkInDate,
+              checkOutDate,
               nights: 2,
               numberOfRooms: 1,
               priceSnapshot: {
@@ -135,8 +158,8 @@ describe('Mobile Booking & Inventory Hold Suite', () => {
       {
         propertyId: 'prop_123',
         roomTypeId: 'room_deluxe',
-        checkInDate: '2026-12-10',
-        checkOutDate: '2026-12-12',
+        checkInDate,
+        checkOutDate,
         numberOfRooms: 1,
         adults: 2,
         guestDetails: {

@@ -5,11 +5,16 @@ import { env } from '../config/env';
 import { db } from '../config/database';
 import { bookingHoldExpiryService } from '../modules/bookings/booking-expiry.service';
 import { notificationDeliveryWorker } from '../modules/notifications/delivery/delivery.worker';
+import { NotificationProviderFactory } from '../modules/notifications/providers/notification-provider.factory';
 
 export const startServer = async (app: Application): Promise<http.Server> => {
   // 1. Initial database connection must succeed BEFORE accepting requests
   console.info('[Server] Connecting to database prior to opening HTTP port...');
   await db.connect();
+
+  // 1b. Validate notification provider configuration prior to starting background worker
+  const fcmValidation = NotificationProviderFactory.validateStartupConfiguration();
+  console.info(`[Server] Notification provider initialized (mode=${fcmValidation.mode}, valid=${fcmValidation.valid}).`);
 
   // 2. Start background room inventory hold expiry worker
   // Periodically scans and expires abandoned holds to prevent Denial of Inventory (DoI)
@@ -55,17 +60,30 @@ export const startServer = async (app: Application): Promise<http.Server> => {
     }
 
     // Stop and drain background notification outbox delivery worker prior to DB disconnect
+    let workerSafeToDisconnectDb = true;
     try {
-      await notificationDeliveryWorker.stopPeriodicWorker(
+      const workerShutdown = await notificationDeliveryWorker.stopPeriodicWorker(
         NOTIFICATION_RULES.SHUTDOWN_DRAIN_TIMEOUT_MS,
       );
-      console.info('[Server] Background notification outbox delivery worker stopped.');
+      workerSafeToDisconnectDb =
+        workerShutdown.remainingDbOperations === 0 && !notificationDeliveryWorker.hasActiveOperations();
+      console.info(
+        `[Server] Background notification outbox delivery worker stopped (drained=${workerShutdown.drained}, timedOut=${workerShutdown.timedOut}, remainingDbOps=${workerShutdown.remainingDbOperations}).`,
+      );
     } catch (workerErr) {
+      workerSafeToDisconnectDb = !notificationDeliveryWorker.hasActiveOperations();
       console.error('[Server] Error while stopping notification delivery worker:', workerErr);
     }
 
     server.close(async () => {
       console.info('[Server] HTTP connections closed.');
+      if (!workerSafeToDisconnectDb || notificationDeliveryWorker.hasActiveOperations()) {
+        console.warn(
+          '[Server] Deferring db.disconnect() because background worker DB operations are still in flight.',
+        );
+        process.exit(1);
+        return;
+      }
       try {
         await db.disconnect();
       } catch (err) {

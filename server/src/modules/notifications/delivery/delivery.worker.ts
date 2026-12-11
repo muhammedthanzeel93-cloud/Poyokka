@@ -24,6 +24,13 @@ export interface DeliveryBatchResult {
   recoveredLeasesCount?: number;
 }
 
+export interface WorkerShutdownResult {
+  drained: boolean;
+  timedOut: boolean;
+  abortSignaled: boolean;
+  remainingDbOperations: number;
+}
+
 const normalizeDataMap = (rawData: unknown): Record<string, string> => {
   if (!rawData) {
     return {};
@@ -40,8 +47,12 @@ const normalizeDataMap = (rawData: unknown): Record<string, string> => {
 export class NotificationDeliveryWorker {
   private isProcessing = false;
   private isShuttingDown = false;
+  private abortedByShutdown = false;
   private timer: NodeJS.Timeout | null = null;
   private activeBatchPromise: Promise<DeliveryBatchResult> | null = null;
+  private activeBatchAbortController: AbortController | null = null;
+  private activeDbOpsCount = 0;
+  private dbOpsIdleResolvers: Array<() => void> = [];
   private workerId: string;
 
   constructor(
@@ -72,8 +83,65 @@ export class NotificationDeliveryWorker {
     return this.timer !== null && !this.isShuttingDown;
   }
 
+  public getActiveDbOperationsCount(): number {
+    return this.activeDbOpsCount;
+  }
+
+  public hasActiveOperations(): boolean {
+    return this.activeDbOpsCount > 0 || (this.isProcessing && !this.abortedByShutdown);
+  }
+
   private getProvider(): INotificationProvider {
     return this.provider || NotificationProviderFactory.getProvider();
+  }
+
+  private async trackDbOperation<T>(op: () => Promise<T>): Promise<T> {
+    this.activeDbOpsCount++;
+    try {
+      return await op();
+    } finally {
+      this.activeDbOpsCount--;
+      if (this.activeDbOpsCount === 0) {
+        const waiters = this.dbOpsIdleResolvers.splice(0, this.dbOpsIdleResolvers.length);
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
+    }
+  }
+
+  private async waitForActiveDbOpsIdle(timeoutMs: number): Promise<boolean> {
+    if (this.activeDbOpsCount === 0) {
+      return true;
+    }
+
+    let timeoutHandle: NodeJS.Timeout | undefined;
+    let resolverRef: (() => void) | undefined;
+
+    try {
+      return await Promise.race([
+        new Promise<boolean>((resolve) => {
+          resolverRef = () => resolve(true);
+          this.dbOpsIdleResolvers.push(resolverRef);
+        }),
+        new Promise<boolean>((resolve) => {
+          timeoutHandle = setTimeout(() => resolve(false), Math.max(10, timeoutMs));
+          if (timeoutHandle.unref) {
+            timeoutHandle.unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      if (resolverRef) {
+        const idx = this.dbOpsIdleResolvers.indexOf(resolverRef);
+        if (idx >= 0) {
+          this.dbOpsIdleResolvers.splice(idx, 1);
+        }
+      }
+    }
   }
 
   /**
@@ -89,6 +157,7 @@ export class NotificationDeliveryWorker {
     }
 
     this.isShuttingDown = false;
+    this.abortedByShutdown = false;
 
     const runTick = async () => {
       if (this.isShuttingDown) {
@@ -122,11 +191,14 @@ export class NotificationDeliveryWorker {
   }
 
   /**
-   * Stops the periodic outbox worker and awaits any in-flight batch up to drainTimeoutMs.
+   * Stops the periodic outbox worker, awaits any in-flight batch up to drainTimeoutMs,
+   * signals AbortSignal cancellation on timeout, blocks post-timeout DB writes so
+   * unacknowledged records remain recoverable via lease expiry, and waits for active
+   * DB operations before returning.
    */
   public async stopPeriodicWorker(
     drainTimeoutMs: number = NOTIFICATION_RULES.SHUTDOWN_DRAIN_TIMEOUT_MS,
-  ): Promise<void> {
+  ): Promise<WorkerShutdownResult> {
     this.isShuttingDown = true;
 
     if (this.timer) {
@@ -134,34 +206,67 @@ export class NotificationDeliveryWorker {
       this.timer = null;
     }
 
+    let drained = true;
+    let timedOut = false;
+    let abortSignaled = false;
+
     if (this.activeBatchPromise) {
       console.info(
         `[NotificationDeliveryWorker] Draining active outbox batch (workerId=${this.workerId}, timeoutMs=${drainTimeoutMs})...`,
       );
       let timeoutHandle: NodeJS.Timeout | undefined;
       try {
-        await Promise.race([
-          this.activeBatchPromise.catch(() => undefined),
-          new Promise<void>((resolve) => {
+        const finished = await Promise.race([
+          this.activeBatchPromise.then(() => true).catch(() => true),
+          new Promise<boolean>((resolve) => {
             timeoutHandle = setTimeout(() => {
-              console.warn(
-                `[NotificationDeliveryWorker] Graceful drain timed out after ${drainTimeoutMs}ms (workerId=${this.workerId}).`,
-              );
-              resolve();
+              resolve(false);
             }, drainTimeoutMs);
             if (timeoutHandle.unref) {
               timeoutHandle.unref();
             }
           }),
         ]);
+
+        if (!finished) {
+          drained = false;
+          timedOut = true;
+          this.abortedByShutdown = true;
+
+          if (this.activeBatchAbortController && !this.activeBatchAbortController.signal.aborted) {
+            this.activeBatchAbortController.abort();
+            abortSignaled = true;
+          }
+
+          console.warn(
+            `[NotificationDeliveryWorker] Graceful drain timed out after ${drainTimeoutMs}ms (workerId=${this.workerId}, abortSignaled=${abortSignaled}). Further DB acknowledgements blocked; unacknowledged records remain recoverable after lease expiry.`,
+          );
+
+          // Allow abortable provider cleanup & any currently executing DB op to finish cleanly
+          if (this.activeDbOpsCount > 0) {
+            await this.waitForActiveDbOpsIdle(Math.max(250, Math.min(2000, drainTimeoutMs)));
+          }
+        }
       } finally {
         if (timeoutHandle) {
           clearTimeout(timeoutHandle);
         }
       }
+    } else if (this.activeDbOpsCount > 0) {
+      await this.waitForActiveDbOpsIdle(drainTimeoutMs);
     }
 
-    console.info(`[NotificationDeliveryWorker] Periodic outbox worker stopped (workerId=${this.workerId}).`);
+    const remainingDbOperations = this.activeDbOpsCount;
+    console.info(
+      `[NotificationDeliveryWorker] Periodic outbox worker stopped (workerId=${this.workerId}, drained=${drained}, timedOut=${timedOut}, remainingDbOperations=${remainingDbOperations}).`,
+    );
+
+    return {
+      drained,
+      timedOut,
+      abortSignaled,
+      remainingDbOperations,
+    };
   }
 
   private async persistOutboxAcknowledgement(
@@ -176,14 +281,24 @@ export class NotificationDeliveryWorker {
       lockedBy?: string | null;
     },
   ): Promise<boolean> {
-    if (
-      item.lockedBy &&
-      typeof this.repo.updateOutboxResultWithLeaseCheck === 'function'
-    ) {
-      return this.repo.updateOutboxResultWithLeaseCheck(item._id, item.lockedBy, updates);
+    if (this.abortedByShutdown) {
+      return false;
     }
-    await this.repo.updateOutboxResult(item._id, updates);
-    return true;
+    return this.trackDbOperation(async () => {
+      if (
+        item.lockedBy &&
+        typeof this.repo.updateOutboxResultWithLeaseCheck === 'function'
+      ) {
+        return this.repo.updateOutboxResultWithLeaseCheck(
+          item._id,
+          item.lockedBy,
+          updates,
+          item.lockedAt ?? null,
+        );
+      }
+      await this.repo.updateOutboxResult(item._id, updates);
+      return true;
+    });
   }
 
   public async processPendingOutboxBatch(
@@ -202,7 +317,11 @@ export class NotificationDeliveryWorker {
     }
 
     this.isProcessing = true;
-    const executionPromise = this.executeBatch(batchSize, referenceNow);
+    this.abortedByShutdown = false;
+    const abortController = new AbortController();
+    this.activeBatchAbortController = abortController;
+
+    const executionPromise = this.executeBatch(batchSize, referenceNow, abortController.signal);
     this.activeBatchPromise = executionPromise;
 
     try {
@@ -210,12 +329,16 @@ export class NotificationDeliveryWorker {
     } finally {
       this.isProcessing = false;
       this.activeBatchPromise = null;
+      if (this.activeBatchAbortController === abortController) {
+        this.activeBatchAbortController = null;
+      }
     }
   }
 
   private async executeBatch(
     batchSize: number,
     referenceNow: Date,
+    abortSignal: AbortSignal,
   ): Promise<DeliveryBatchResult> {
     const result: DeliveryBatchResult = {
       scannedCount: 0,
@@ -226,21 +349,28 @@ export class NotificationDeliveryWorker {
       recoveredLeasesCount: 0,
     };
 
-    const items = (typeof this.repo.claimPendingOutboxBatch === 'function'
-      ? await this.repo.claimPendingOutboxBatch(
-          batchSize,
-          referenceNow,
-          this.workerId,
-          NOTIFICATION_RULES.LEASE_DURATION_MS,
-        )
-      : await this.repo.findPendingOutboxBatch(batchSize, referenceNow)) as Array<
-      INotificationOutboxDocument & { recoveredFromWorkerId?: string | null }
-    >;
+    const items = (await this.trackDbOperation(() =>
+      typeof this.repo.claimPendingOutboxBatch === 'function'
+        ? this.repo.claimPendingOutboxBatch(
+            batchSize,
+            referenceNow,
+            this.workerId,
+            NOTIFICATION_RULES.LEASE_DURATION_MS,
+          )
+        : this.repo.findPendingOutboxBatch(batchSize, referenceNow),
+    )) as Array<INotificationOutboxDocument & { recoveredFromWorkerId?: string | null }>;
 
     result.scannedCount = items.length;
     const provider = this.getProvider();
 
     for (const item of items) {
+      if (this.abortedByShutdown || abortSignal.aborted) {
+        console.warn(
+          `[NotificationDeliveryWorker] Shutdown abort active; leaving remaining claimed outbox=${item._id} unacknowledged for lease recovery.`,
+        );
+        break;
+      }
+
       if (item.recoveredFromWorkerId) {
         result.recoveredLeasesCount = (result.recoveredLeasesCount || 0) + 1;
         console.warn(
@@ -251,9 +381,13 @@ export class NotificationDeliveryWorker {
       let providerDispatched = false;
       try {
         // 1. Fetch active device tokens for the recipient account
-        const tokens = await this.repo.findActiveTokensByAccountId(
-          item.recipientAccountId,
+        const tokens = await this.trackDbOperation(() =>
+          this.repo.findActiveTokensByAccountId(item.recipientAccountId),
         );
+
+        if (this.abortedByShutdown || abortSignal.aborted) {
+          break;
+        }
 
         // If no mobile device has registered push tokens yet, consider outbox completed
         if (tokens.length === 0) {
@@ -263,14 +397,18 @@ export class NotificationDeliveryWorker {
           });
           if (!acked) {
             console.warn(
-              `[NotificationDeliveryWorker] Lease lost before acknowledgement for outbox=${item._id} (workerId=${this.workerId}).`,
+              `[NotificationDeliveryWorker] Lease lost or shutdown active before acknowledgement for outbox=${item._id} (workerId=${this.workerId}).`,
             );
             continue;
           }
-          await this.repo.updateDeliveryStatus(
-            item.notificationId,
-            NOTIFICATION_DELIVERY_STATUSES.DELIVERED,
-          );
+          if (!this.abortedByShutdown) {
+            await this.trackDbOperation(() =>
+              this.repo.updateDeliveryStatus(
+                item.notificationId,
+                NOTIFICATION_DELIVERY_STATUSES.DELIVERED,
+              ),
+            );
+          }
           result.deliveredCount++;
           continue;
         }
@@ -291,16 +429,34 @@ export class NotificationDeliveryWorker {
           idempotencyKey: item.idempotencyKey,
           notificationId: item.notificationId.toString(),
           eventType: item.eventType,
+          abortSignal,
         });
+
+        // Critical shutdown guard: if drain timed out while provider was in flight,
+        // skip all subsequent DB writes so MongoDB can shut down safely and record
+        // remains PENDING until lease expiry.
+        if (this.abortedByShutdown || abortSignal.aborted) {
+          console.warn(
+            `[NotificationDeliveryWorker] Skipping post-dispatch DB writes for outbox=${item._id} due to shutdown drain timeout (providerSuccess=${pushResult.success}).`,
+          );
+          break;
+        }
+
         providerDispatched = pushResult.success;
 
         // 3. Clean up any invalid or unregistered tokens returned by provider
         if (pushResult.invalidTokens && pushResult.invalidTokens.length > 0) {
-          const cleaned = await this.repo.deactivateTokens(
-            pushResult.invalidTokens,
-            'FCM_TOKEN_UNREGISTERED',
+          const cleaned = await this.trackDbOperation(() =>
+            this.repo.deactivateTokens(
+              pushResult.invalidTokens,
+              'FCM_TOKEN_UNREGISTERED',
+            ),
           );
           result.invalidTokensCleanedCount += cleaned;
+        }
+
+        if (this.abortedByShutdown || abortSignal.aborted) {
+          break;
         }
 
         if (pushResult.success) {
@@ -314,10 +470,14 @@ export class NotificationDeliveryWorker {
             );
             continue;
           }
-          await this.repo.updateDeliveryStatus(
-            item.notificationId,
-            NOTIFICATION_DELIVERY_STATUSES.DELIVERED,
-          );
+          if (!this.abortedByShutdown) {
+            await this.trackDbOperation(() =>
+              this.repo.updateDeliveryStatus(
+                item.notificationId,
+                NOTIFICATION_DELIVERY_STATUSES.DELIVERED,
+              ),
+            );
+          }
           result.deliveredCount++;
         } else {
           const nextAttempt = item.attempts + 1;
@@ -328,10 +488,12 @@ export class NotificationDeliveryWorker {
               lastError: pushResult.error || 'Max delivery attempts exceeded',
               processedAt: new Date(),
             });
-            if (acked) {
-              await this.repo.updateDeliveryStatus(
-                item.notificationId,
-                NOTIFICATION_DELIVERY_STATUSES.FAILED,
+            if (acked && !this.abortedByShutdown) {
+              await this.trackDbOperation(() =>
+                this.repo.updateDeliveryStatus(
+                  item.notificationId,
+                  NOTIFICATION_DELIVERY_STATUSES.FAILED,
+                ),
               );
             }
             console.error(
@@ -358,6 +520,13 @@ export class NotificationDeliveryWorker {
           }
         }
       } catch (itemErr: unknown) {
+        if (this.abortedByShutdown || abortSignal.aborted) {
+          console.warn(
+            `[NotificationDeliveryWorker] Skipping error acknowledgement for outbox=${item._id} due to shutdown drain timeout.`,
+          );
+          break;
+        }
+
         const errorMsg =
           itemErr instanceof Error ? itemErr.message : 'Unknown item processing error';
         const nextAttempt = item.attempts + 1;
@@ -375,10 +544,12 @@ export class NotificationDeliveryWorker {
               lastError: errorMsg,
               processedAt: new Date(),
             });
-            if (acked) {
-              await this.repo.updateDeliveryStatus(
-                item.notificationId,
-                NOTIFICATION_DELIVERY_STATUSES.FAILED,
+            if (acked && !this.abortedByShutdown) {
+              await this.trackDbOperation(() =>
+                this.repo.updateDeliveryStatus(
+                  item.notificationId,
+                  NOTIFICATION_DELIVERY_STATUSES.FAILED,
+                ),
               );
             }
             result.deadLetterCount++;

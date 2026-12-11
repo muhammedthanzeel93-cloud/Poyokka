@@ -688,4 +688,142 @@ describe('Notification Delivery Worker & Lifecycle (Day 26)', () => {
     assert.strictEqual(baseRepo.inMemoryNotifications.size, 1);
     assert.strictEqual(baseRepo.inMemoryOutbox.size, 1);
   });
+
+  it('13. Safe worker shutdown timeout: signals AbortSignal on in-flight provider, blocks late DB writes, and leaves record recoverable via lease expiry', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Shutdown timeout test',
+      idempotencyKey: 'evt_shutdown_timeout_13',
+    });
+
+    let observedAbortSignal: AbortSignal | undefined;
+    let resolveLateProvider!: (val: PushDeliveryResult) => void;
+    let providerStarted = false;
+
+    const hangingProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: (params) => {
+        observedAbortSignal = params.abortSignal;
+        providerStarted = true;
+        // Ignores abortSignal intentionally to prove post-timeout DB-write suppression even for non-abortable providers
+        return new Promise<PushDeliveryResult>((resolve) => {
+          resolveLateProvider = resolve;
+        });
+      },
+    };
+
+    const shutdownWorker = new NotificationDeliveryWorker(baseRepo, hangingProvider, 'worker-timeout-13');
+    shutdownWorker.startPeriodicWorker(20);
+
+    while (!providerStarted) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const shutdownResult = await shutdownWorker.stopPeriodicWorker(40);
+    assert.strictEqual(shutdownResult.drained, false);
+    assert.strictEqual(shutdownResult.timedOut, true);
+    assert.strictEqual(shutdownResult.abortSignaled, true);
+    assert.strictEqual(shutdownResult.remainingDbOperations, 0);
+    assert.strictEqual(observedAbortSignal?.aborted, true, 'AbortSignal must be signaled to cancel HTTP requests');
+
+    // Late provider completion AFTER drain timeout must NOT mutate DB / mark DELIVERED
+    resolveLateProvider({ success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const [outboxItem] = Array.from(baseRepo.inMemoryOutbox.values());
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+    assert.strictEqual(outboxItem.lockedBy, 'worker-timeout-13');
+
+    // Restart recovery: a fresh worker starting via startPeriodicWorker({ runImmediately: true }) after lease expiry delivers it
+    outboxItem.lockedAt = new Date(Date.now() - 60000);
+    const recoveredProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: async () => ({ success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] }),
+    };
+    const restartedWorker = new NotificationDeliveryWorker(baseRepo, recoveredProvider, 'worker-restarted-13');
+    restartedWorker.startPeriodicWorker(1000, { runImmediately: true });
+
+    await new Promise((r) => setTimeout(r, 40));
+    const stopRestarted = await restartedWorker.stopPeriodicWorker(1000);
+    assert.strictEqual(stopRestarted.drained, true);
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.DELIVERED);
+  });
+
+  it('14. Safe shutdown waits for active in-flight DB operations before returning remainingDbOperations === 0', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Active DB op drain check',
+      idempotencyKey: 'evt_db_drain_14',
+    });
+
+    let dbAckStarted = false;
+    let dbAckFinished = false;
+    const origLeaseAck = baseRepo.updateOutboxResultWithLeaseCheck.bind(baseRepo);
+    baseRepo.updateOutboxResultWithLeaseCheck = async (...args) => {
+      dbAckStarted = true;
+      await new Promise((r) => setTimeout(r, 80));
+      const res = await origLeaseAck(...args);
+      dbAckFinished = true;
+      return res;
+    };
+
+    const fastProvider: INotificationProvider = {
+      providerName: 'FCM',
+      sendPush: async () => ({ success: true, deliveredCount: 1, failedCount: 0, invalidTokens: [] }),
+    };
+
+    const workerDb = new NotificationDeliveryWorker(baseRepo, fastProvider, 'worker-db-drain-14');
+    const batchPromise = workerDb.processPendingOutboxBatch(10);
+
+    while (!dbAckStarted) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+
+    // Even if drain timeout (15ms) is shorter than remaining DB ack (80ms), stopPeriodicWorker waits for the active DB op to finish!
+    const shutdownRes = await workerDb.stopPeriodicWorker(15);
+    assert.strictEqual(dbAckFinished, true, 'Shutdown must not finish while an active DB op is in flight');
+    assert.strictEqual(shutdownRes.remainingDbOperations, 0);
+    await batchPromise;
+  });
+
+  it('15. ABA fencing check: stale worker with same workerId but older lockedAt cannot overwrite reclaimed lease', async () => {
+    const baseRepo = new NotificationRepository();
+    const baseService = new NotificationService(baseRepo);
+    await baseRepo.upsertDeviceToken(testRecipientId, validDeviceToken, DEVICE_PLATFORMS.ANDROID);
+
+    await baseService.publishEvent({
+      recipientAccountId: testRecipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'ABA fence test',
+      idempotencyKey: 'evt_aba_fence_15',
+    });
+
+    const olderLockedAt = new Date(Date.now() - 60000);
+    const newerLockedAt = new Date();
+    const [outboxItem] = Array.from(baseRepo.inMemoryOutbox.values());
+    outboxItem.lockedBy = 'same-worker-id';
+    outboxItem.lockedAt = newerLockedAt;
+
+    const allowed = await baseRepo.updateOutboxResultWithLeaseCheck(
+      outboxItem._id,
+      'same-worker-id',
+      { status: NOTIFICATION_DELIVERY_STATUSES.DELIVERED },
+      olderLockedAt,
+    );
+    assert.strictEqual(allowed, false, 'Stale lockedAt timestamp must fail lease fencing check');
+    assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+  });
 });

@@ -45,6 +45,7 @@ export class BookingService {
   public validateDateRange(
     checkInDate: string,
     checkOutDate: string,
+    referenceNow: Date = new Date(),
   ): { isValid: boolean; nights: number; error?: string } {
     const checkInRegex = /^\d{4}-\d{2}-\d{2}$/;
     if (!checkInRegex.test(checkInDate) || !checkInRegex.test(checkOutDate)) {
@@ -58,7 +59,7 @@ export class BookingService {
       return { isValid: false, nights: 0, error: 'Invalid calendar dates' };
     }
 
-    const today = new Date();
+    const today = new Date(referenceNow.getTime());
     today.setUTCHours(0, 0, 0, 0);
 
     if (checkIn.getTime() < today.getTime()) {

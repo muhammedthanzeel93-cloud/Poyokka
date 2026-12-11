@@ -12,8 +12,10 @@ import React, {
 import { NotificationDto } from '@kerala-tourism/shared-types';
 import { api } from '../services/api';
 import {
+  IncomingPushNotificationPayload,
   mobileNotificationService,
   PermissionStatus,
+  PushIngestionResult,
 } from '../services/notification.service';
 import { useAuth } from './AuthContext';
 
@@ -30,6 +32,9 @@ export interface NotificationContextType {
   markAllAsRead: () => Promise<void>;
   deleteNotification: (notificationId: string) => Promise<void>;
   refreshAll: () => Promise<void>;
+  handleIncomingPushNotification: (
+    payload: IncomingPushNotificationPayload,
+  ) => Promise<PushIngestionResult>;
 }
 
 const NotificationContext = createContext<NotificationContextType | undefined>(undefined);
@@ -145,6 +150,17 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({
     await Promise.all([fetchUnreadCount(), fetchNotifications()]);
   }, [fetchUnreadCount, fetchNotifications]);
 
+  const handleIncomingPushNotification = useCallback(
+    async (payload: IncomingPushNotificationPayload): Promise<PushIngestionResult> => {
+      return mobileNotificationService.ingestIncomingNotification(payload, async () => {
+        if (isAuthenticated) {
+          await Promise.all([fetchUnreadCount(), fetchNotifications()]);
+        }
+      });
+    },
+    [isAuthenticated, fetchUnreadCount, fetchNotifications],
+  );
+
   useEffect(() => {
     if (isAuthenticated) {
       fetchUnreadCount();
@@ -170,6 +186,7 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({
         markAllAsRead,
         deleteNotification,
         refreshAll,
+        handleIncomingPushNotification,
       }}
     >
       {children}

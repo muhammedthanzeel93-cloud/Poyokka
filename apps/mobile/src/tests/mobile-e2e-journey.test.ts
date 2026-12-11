@@ -111,8 +111,14 @@ describe('DAY 27 — Mobile Application End-to-End Integration Journey', () => {
     // ------------------------------------------------------------------------
     // Step 2: Date Boundary Validation & Room Availability Check
     // ------------------------------------------------------------------------
-    const checkInDate = '2026-12-10';
-    const checkOutDate = '2026-12-13'; // 3 nights
+    const formatRelativeUtcDate = (daysAhead: number): string => {
+      const now = new Date();
+      return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + daysAhead))
+        .toISOString()
+        .split('T')[0];
+    };
+    const checkInDate = formatRelativeUtcDate(5);
+    const checkOutDate = formatRelativeUtcDate(8); // 3 nights
 
     // Client-side date boundary validation
     const dateCheck = bookingService.validateDateRange(checkInDate, checkOutDate);
@@ -120,7 +126,7 @@ describe('DAY 27 — Mobile Application End-to-End Integration Journey', () => {
     assert.equal(dateCheck.nights, 3);
 
     // Verify invalid inverted dates are rejected client-side before network call
-    const invertedCheck = bookingService.validateDateRange('2026-12-15', '2026-12-10');
+    const invertedCheck = bookingService.validateDateRange(checkOutDate, checkInDate);
     assert.equal(invertedCheck.isValid, false);
     assert.match(invertedCheck.error || '', /after/i);
 
