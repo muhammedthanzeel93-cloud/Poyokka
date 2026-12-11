@@ -107,6 +107,9 @@ export class AuthService {
         return false;
       }
 
+      // Sync current native push token registration after cold-start session restoration
+      mobileNotificationService.registerDeviceWithBackend().catch(() => {});
+
       return true;
     } catch {
       await this.clearLocalSession();

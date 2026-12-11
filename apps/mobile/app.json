@@ -25,9 +25,18 @@
       "permissions": [
         "INTERNET",
         "VIBRATE",
-        "RECEIVE_BOOT_COMPLETED"
+        "RECEIVE_BOOT_COMPLETED",
+        "POST_NOTIFICATIONS"
       ]
     },
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "color": "#145C43"
+        }
+      ]
+    ],
     "web": {
       "favicon": "./assets/favicon.png"
     }

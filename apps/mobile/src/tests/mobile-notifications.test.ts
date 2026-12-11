@@ -7,8 +7,11 @@ import test, { describe, beforeEach, afterEach } from 'node:test';
 import { api } from '../services/api';
 import { authService } from '../services/auth.service';
 import {
+  INativeNotificationsModule,
   MobileNotificationService,
   mobileNotificationService,
+  NativeExpoNotification,
+  NativeExpoNotificationResponse,
 } from '../services/notification.service';
 import { secureStorage } from '../services/secure-storage';
 import { NOTIFICATION_TYPES } from '@kerala-tourism/constants';
@@ -31,6 +34,10 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+    mobileNotificationService.resetLifecycleForTesting();
+    mobileNotificationService.resetDeduplicationCacheForTesting();
+    mobileNotificationService.setMockToken(null);
+    secureStorage.resetForTesting();
   });
 
   test('1. Permission Lifecycle & State Changes', async () => {
@@ -46,6 +53,7 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
 
   test('2. Token Generation, Caching & Override', async () => {
     const token1 = await mobileNotificationService.getDeviceToken();
+    assert.ok(token1);
     assert.ok(token1.startsWith('fcm_mobile_mock_'));
 
     // Second call should return identical cached token from secureStorage
@@ -462,5 +470,392 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     assert.equal(r2.deduplicated, false);
     assert.equal(r2.dedupKey, null);
     assert.equal(displayCount, 2);
+  });
+
+  test('10. Native FCM token acquisition, permission denial, unavailable native fail-closed in production, token refresh, and logout cleanup', async () => {
+    let channelConfigured: string | null = null;
+    let currentNativeToken = 'fcm_live_native_token_9876543210';
+    const tokenRefreshHolder: { cb: ((t: { type: string; data: string }) => void) | null } = {
+      cb: null,
+    };
+    const registeredTokens: string[] = [];
+    let unregisteredDeviceId: string | null = null;
+
+    const mockNative: INativeNotificationsModule = {
+      getPermissionsAsync: async () => ({ status: 'undetermined', granted: false }),
+      requestPermissionsAsync: async () => ({ status: 'granted', granted: true }),
+      setNotificationChannelAsync: async (channelId) => {
+        channelConfigured = channelId;
+      },
+      getDevicePushTokenAsync: async () => ({
+        type: 'android',
+        data: currentNativeToken,
+      }),
+      addPushTokenListener: (cb) => {
+        tokenRefreshHolder.cb = cb as (t: { type: string; data: string }) => void;
+        return {
+          remove: () => {
+            tokenRefreshHolder.cb = null;
+          },
+        };
+      },
+    };
+
+    mobileNotificationService.setNativeModuleForTesting(mockNative);
+    mobileNotificationService.setProductionModeForTesting(true);
+
+    // Production prohibits mock token overrides
+    assert.throws(
+      () => mobileNotificationService.setMockToken('fcm_mobile_mock_bad'),
+      /prohibited in production/,
+    );
+
+    const granted = await mobileNotificationService.requestPermission();
+    assert.equal(granted, true);
+    assert.equal(channelConfigured, 'kerala_tourism_alerts');
+
+    global.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/tourist/devices') && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        registeredTokens.push(body.deviceToken);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { device: { id: 'dev_native_001', platform: body.platform } },
+          }),
+        } as any;
+      }
+      if (urlStr.includes('/api/v1/tourist/devices/dev_native_001') && init?.method === 'DELETE') {
+        unregisteredDeviceId = 'dev_native_001';
+        return { ok: true, status: 200, json: async () => ({ success: true }) } as any;
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    };
+
+    // Registers actual native FCM token
+    const devId = await mobileNotificationService.registerDeviceWithBackend();
+    assert.equal(devId, 'dev_native_001');
+    assert.deepEqual(registeredTokens, ['fcm_live_native_token_9876543210']);
+
+    // Token refresh listener updates stored token and re-registers with backend
+    const detach = mobileNotificationService.attachPushLifecycle({});
+    assert.ok(tokenRefreshHolder.cb);
+    currentNativeToken = 'fcm_live_native_token_rotated_112233';
+    tokenRefreshHolder.cb({ type: 'android', data: currentNativeToken });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(registeredTokens, [
+      'fcm_live_native_token_9876543210',
+      'fcm_live_native_token_rotated_112233',
+    ]);
+    assert.equal(
+      await secureStorage.getItemAsync('kt_mobile_registered_device_token'),
+      'fcm_live_native_token_rotated_112233',
+    );
+    detach();
+
+    // Rejects ExpoPushToken format in native FCM path
+    mobileNotificationService.setNativeModuleForTesting({
+      ...mockNative,
+      getPermissionsAsync: async () => ({ status: 'granted', granted: true }),
+      getDevicePushTokenAsync: async () => ({ type: 'expo', data: 'ExponentPushToken[abc123]' }),
+    });
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'INVALID_NATIVE_PUSH_TOKEN');
+
+    // Unavailable native module in production fails closed without generating mock tokens
+    mobileNotificationService.setNativeModuleForTesting(null);
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'NATIVE_PUSH_UNAVAILABLE');
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(), null);
+
+    // Permission denial blocks token acquisition & registration
+    mobileNotificationService.setNativeModuleForTesting({
+      getPermissionsAsync: async () => ({ status: 'denied', granted: false }),
+      requestPermissionsAsync: async () => ({ status: 'denied', granted: false }),
+      getDevicePushTokenAsync: async () => ({ type: 'android', data: 'should_not_be_used' }),
+    });
+    assert.equal(await mobileNotificationService.requestPermission(), false);
+    assert.equal(mobileNotificationService.getPermissionStatus(), 'denied');
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+
+    // Logout unregisters backend device and wipes both deviceId and deviceToken keys
+    await authService.logout();
+    assert.equal(unregisteredDeviceId, 'dev_native_001');
+    assert.equal(await secureStorage.getItemAsync('kt_mobile_registered_device_id'), null);
+    assert.equal(await secureStorage.getItemAsync('kt_mobile_registered_device_token'), null);
+  });
+
+  test('11. Real app lifecycle listeners: foreground receipt, tap response, cold-start, duplicate mount guard, and clean removal', async () => {
+    let receivedListenerCount = 0;
+    let responseListenerCount = 0;
+    let removedCount = 0;
+    let fgListener: ((n: NativeExpoNotification) => void) | null = null;
+    let respListener: ((r: NativeExpoNotificationResponse) => void) | null = null;
+
+    const coldStartResponse: NativeExpoNotificationResponse = {
+      actionIdentifier: 'DEFAULT',
+      notification: {
+        date: 1000,
+        request: {
+          identifier: 'req_cold_1',
+          content: {
+            title: 'Refund Initiated',
+            body: 'Cold-start tap',
+            data: { eventId: 'evt_cold_start_01', route: 'booking_details', bookingId: 'bk_cold_1' },
+          },
+        },
+      },
+    };
+
+    mobileNotificationService.setNativeModuleForTesting({
+      setNotificationHandler: () => {},
+      addNotificationReceivedListener: (cb) => {
+        receivedListenerCount++;
+        fgListener = cb;
+        return {
+          remove: () => {
+            removedCount++;
+            fgListener = null;
+          },
+        };
+      },
+      addNotificationResponseReceivedListener: (cb) => {
+        responseListenerCount++;
+        respListener = cb;
+        return {
+          remove: () => {
+            removedCount++;
+            respListener = null;
+          },
+        };
+      },
+      addPushTokenListener: () => ({
+        remove: () => {
+          removedCount++;
+        },
+      }),
+      getLastNotificationResponseAsync: async () => coldStartResponse,
+    });
+
+    const fgPayloads: string[] = [];
+    const tappedContexts: Array<{ eventId?: string; isColdStart: boolean }> = [];
+
+    const detach1 = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: (p) => {
+        fgPayloads.push(p.data?.eventId || '');
+      },
+      onNotificationResponse: (p, ctx) => {
+        tappedContexts.push({ eventId: p.data?.eventId, isColdStart: ctx.isColdStart });
+      },
+    });
+
+    // Re-attaching while mounted (e.g., component rerender) must NOT register duplicate OS listeners
+    const detach2 = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: (p) => {
+        fgPayloads.push(p.data?.eventId || '');
+      },
+      onNotificationResponse: (p, ctx) => {
+        tappedContexts.push({ eventId: p.data?.eventId, isColdStart: ctx.isColdStart });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(receivedListenerCount, 1);
+    assert.equal(responseListenerCount, 1);
+    assert.equal(mobileNotificationService.getActiveListenerCount(), 3);
+    assert.deepEqual(tappedContexts, [{ eventId: 'evt_cold_start_01', isColdStart: true }]);
+    assert.deepEqual(fgPayloads, ['evt_cold_start_01']);
+
+    // Duplicate foreground receipt for cold-start eventId is deduplicated cleanly
+    fgListener!({
+      request: {
+        identifier: 'req_fg_dup_cold',
+        content: { title: 'Dup', body: 'Dup', data: { eventId: 'evt_cold_start_01' } },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(fgPayloads, ['evt_cold_start_01']);
+
+    // New foreground receipt followed by user tap: receipt triggers ingest ONCE, tap STILL navigates
+    fgListener!({
+      request: {
+        identifier: 'req_fg_live_2',
+        content: {
+          title: 'Refund Processed',
+          body: 'Live fg',
+          data: { eventId: 'evt_fg_live_02', bookingId: 'bk_2' },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(fgPayloads, ['evt_cold_start_01', 'evt_fg_live_02']);
+
+    respListener!({
+      actionIdentifier: 'DEFAULT',
+      notification: {
+        request: {
+          identifier: 'req_fg_live_2',
+          content: {
+            title: 'Refund Processed',
+            body: 'Live fg',
+            data: { eventId: 'evt_fg_live_02', bookingId: 'bk_2' },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Foreground display stayed deduplicated at 1 call per event, while tap navigation still fired once
+    assert.deepEqual(fgPayloads, ['evt_cold_start_01', 'evt_fg_live_02']);
+    assert.equal(tappedContexts.length, 2);
+    assert.deepEqual(tappedContexts[1], { eventId: 'evt_fg_live_02', isColdStart: false });
+
+    // Cleanup removes all listeners cleanly; re-attaching does not replay handled cold-start response
+    detach1();
+    assert.equal(removedCount, 3);
+    assert.equal(mobileNotificationService.isLifecycleAttached(), false);
+    assert.equal(mobileNotificationService.getActiveListenerCount(), 0);
+
+    const detach3 = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: (p) => {
+        fgPayloads.push(p.data?.eventId || '');
+      },
+      onNotificationResponse: (p, ctx) => {
+        tappedContexts.push({ eventId: p.data?.eventId || '', isColdStart: ctx.isColdStart });
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(tappedContexts.length, 2);
+    detach2();
+    detach3();
+  });
+
+  test('12. Deduplication failure semantics: display failure allows retry, concurrent duplicates run once, and storage errors fail safely', async () => {
+    const svc = new MobileNotificationService();
+
+    // 1. Display failure MUST NOT mark event as seen; subsequent retry succeeds
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        svc.ingestIncomingNotification(
+          { title: 'Refund', body: 'Body', data: { eventId: 'evt_fail_retry_1' } },
+          async () => {
+            attempts++;
+            throw new Error('UI_DISPLAY_CRASHED');
+          },
+        ),
+      /UI_DISPLAY_CRASHED/,
+    );
+    assert.equal(attempts, 1);
+
+    const retried = await svc.ingestIncomingNotification(
+      { title: 'Refund', body: 'Body', data: { eventId: 'evt_fail_retry_1' } },
+      async () => {
+        attempts++;
+      },
+    );
+    assert.equal(retried.accepted, true);
+    assert.equal(retried.deduplicated, false);
+    assert.equal(attempts, 2);
+
+    // 2. Concurrent duplicate deliveries only invoke onDisplay once
+    let concurrentDisplayCount = 0;
+    const [c1, c2] = await Promise.all([
+      svc.ingestIncomingNotification(
+        { title: 'Concurrent', body: 'B', data: { eventId: 'evt_concurrent_12' } },
+        async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          concurrentDisplayCount++;
+        },
+      ),
+      svc.ingestIncomingNotification(
+        { title: 'Concurrent', body: 'B', data: { eventId: 'evt_concurrent_12' } },
+        async () => {
+          concurrentDisplayCount++;
+        },
+      ),
+    ]);
+    assert.equal(concurrentDisplayCount, 1);
+    assert.equal(Number(c1.accepted) + Number(c2.accepted), 1);
+
+    // 3. Secure-storage READ failure does not overwrite persisted disk keys; recovers cleanly
+    await secureStorage.setItemAsync(
+      'kt_mobile_seen_notification_events',
+      JSON.stringify(['evt:persisted_before_read_err']),
+    );
+    const svcReadFail = new MobileNotificationService();
+    const origGet = secureStorage.getItemAsync.bind(secureStorage);
+    const origSet = secureStorage.setItemAsync.bind(secureStorage);
+
+    let failReads = true;
+    (secureStorage as any).getItemAsync = async (k: string) => {
+      if (failReads) {
+        throw new Error('KEYSTORE_READ_LOCKED');
+      }
+      return origGet(k);
+    };
+
+    try {
+      let readFailDisplays = 0;
+      const rReadFail1 = await svcReadFail.ingestIncomingNotification(
+        { title: 'T', body: 'B', data: { eventId: 'evt_during_read_err' } },
+        () => {
+          readFailDisplays++;
+        },
+      );
+      assert.equal(rReadFail1.accepted, true);
+      // Volatile fallback suppresses immediate duplicate in same session
+      const rReadFailDup = await svcReadFail.ingestIncomingNotification(
+        { title: 'T', body: 'B', data: { eventId: 'evt_during_read_err' } },
+        () => {
+          readFailDisplays++;
+        },
+      );
+      assert.equal(rReadFailDup.accepted, false);
+      assert.equal(rReadFailDup.deduplicated, true);
+      assert.equal(readFailDisplays, 1);
+
+      // Restore reads: original persisted key was NEVER overwritten and still suppresses duplicates
+      failReads = false;
+      const rOldDisk = await svcReadFail.ingestIncomingNotification(
+        { title: 'Old', body: 'Old', data: { eventId: 'persisted_before_read_err' } },
+        () => {
+          readFailDisplays++;
+        },
+      );
+      assert.equal(rOldDisk.accepted, false);
+      assert.equal(rOldDisk.deduplicated, true);
+      assert.equal(readFailDisplays, 1);
+    } finally {
+      (secureStorage as any).getItemAsync = origGet;
+    }
+
+    // 4. Secure-storage WRITE failure keeps bounded in-memory dedup active for session
+    const svcWriteFail = new MobileNotificationService();
+    (secureStorage as any).setItemAsync = async () => {
+      throw new Error('KEYSTORE_WRITE_FULL');
+    };
+    try {
+      let writeFailDisplays = 0;
+      const w1 = await svcWriteFail.ingestIncomingNotification(
+        { title: 'W', body: 'B', data: { eventId: 'evt_write_err_1' } },
+        () => {
+          writeFailDisplays++;
+        },
+      );
+      const w2 = await svcWriteFail.ingestIncomingNotification(
+        { title: 'W', body: 'B', data: { eventId: 'evt_write_err_1' } },
+        () => {
+          writeFailDisplays++;
+        },
+      );
+      assert.equal(w1.accepted, true);
+      assert.equal(w2.deduplicated, true);
+      assert.equal(writeFailDisplays, 1);
+    } finally {
+      (secureStorage as any).setItemAsync = origSet;
+    }
   });
 });

@@ -1,5 +1,9 @@
 /**
  * Notification State Context for Mobile Application
+ *
+ * Wires the application-level push notification lifecycle (foreground receipt,
+ * notification tap response, cold-start recovery, and native FCM token refresh)
+ * directly to MobileNotificationService and NavigationContext.
  */
 
 import React, {
@@ -7,6 +11,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 import { NotificationDto } from '@kerala-tourism/shared-types';
@@ -18,6 +23,7 @@ import {
   PushIngestionResult,
 } from '../services/notification.service';
 import { useAuth } from './AuthContext';
+import { useAppNavigation } from '../navigation/NavigationContext';
 
 export interface NotificationContextType {
   unreadCount: number;
@@ -42,7 +48,9 @@ const NotificationContext = createContext<NotificationContextType | undefined>(u
 export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isLoading: authLoading } = useAuth();
+  const { navigate } = useAppNavigation();
+
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const [notifications, setNotifications] = useState<NotificationDto[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -160,6 +168,74 @@ export const NotificationProvider: React.FC<{ children: React.ReactNode }> = ({
     },
     [isAuthenticated, fetchUnreadCount, fetchNotifications],
   );
+
+  const isAuthenticatedRef = useRef(isAuthenticated);
+  const authLoadingRef = useRef(authLoading);
+  const fetchUnreadCountRef = useRef(fetchUnreadCount);
+  const fetchNotificationsRef = useRef(fetchNotifications);
+  const navigateRef = useRef(navigate);
+  const pendingTapPayloadRef = useRef<IncomingPushNotificationPayload | null>(null);
+
+  isAuthenticatedRef.current = isAuthenticated;
+  authLoadingRef.current = authLoading;
+  fetchUnreadCountRef.current = fetchUnreadCount;
+  fetchNotificationsRef.current = fetchNotifications;
+  navigateRef.current = navigate;
+
+  const navigateFromPushPayload = useCallback(
+    async (payload: IncomingPushNotificationPayload): Promise<void> => {
+      if (!isAuthenticatedRef.current) {
+        navigateRef.current('Login', { returnScreen: 'NotificationCenter' });
+        return;
+      }
+
+      const target = await mobileNotificationService.resolveDeepLinkTarget(payload.data);
+      navigateRef.current(target.screen, target.params);
+    },
+    [],
+  );
+
+  // Register real app notification listeners once per mount; tear down on unmount
+  useEffect(() => {
+    const detach = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: async () => {
+        if (isAuthenticatedRef.current) {
+          await Promise.all([
+            fetchUnreadCountRef.current(),
+            fetchNotificationsRef.current(),
+          ]);
+        }
+      },
+      onNotificationResponse: async (payload) => {
+        if (authLoadingRef.current) {
+          pendingTapPayloadRef.current = payload;
+          return;
+        }
+        await navigateFromPushPayload(payload);
+      },
+      onTokenRefresh: async (newToken) => {
+        if (isAuthenticatedRef.current) {
+          await mobileNotificationService.handlePushTokenRefresh(newToken);
+        }
+      },
+      onPermissionChange: (nextStatus) => {
+        setPermissionStatus(nextStatus);
+      },
+    });
+
+    return () => {
+      detach();
+    };
+  }, [navigateFromPushPayload]);
+
+  // Drain deferred cold-start tap navigation once AuthProvider finishes initializing
+  useEffect(() => {
+    if (!authLoading && pendingTapPayloadRef.current) {
+      const queued = pendingTapPayloadRef.current;
+      pendingTapPayloadRef.current = null;
+      void navigateFromPushPayload(queued);
+    }
+  }, [authLoading, isAuthenticated, navigateFromPushPayload]);
 
   useEffect(() => {
     if (isAuthenticated) {

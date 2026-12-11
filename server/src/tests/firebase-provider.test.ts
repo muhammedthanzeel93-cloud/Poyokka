@@ -471,4 +471,142 @@ describe('FirebaseNotificationProvider & Live FCM HTTP v1 Dispatch Reliability',
     const remainingActive = await repo.findActiveTokensByAccountId(recipientId);
     assert.deepStrictEqual(remainingActive, ['tok_active_valid']);
   });
+
+  it('8. Generic HTTP 404 / NOT_FOUND (wrong project or endpoint without UNREGISTERED): fails as provider error and NEVER deactivates valid device tokens', async () => {
+    const project404Cases = [
+      {
+        name: 'JSON NOT_FOUND without UNREGISTERED detail',
+        body: JSON.stringify({
+          error: {
+            code: 404,
+            status: 'NOT_FOUND',
+            message: 'Requested entity was not found (invalid project ID).',
+          },
+        }),
+      },
+      {
+        name: 'Non-JSON HTML 404 endpoint error',
+        body: '<html>404 Endpoint Not Found</html>',
+      },
+    ];
+
+    for (const sc of project404Cases) {
+      let fcmCalls = 0;
+      const provider = new FirebaseNotificationProvider(
+        TEST_PROJECT_ID,
+        TEST_CLIENT_EMAIL,
+        TEST_RSA_PRIVATE_KEY,
+        false,
+        {
+          fetchFn: (async (url: any) => {
+            if (String(url).includes('oauth2.googleapis.com')) {
+              return new Response(JSON.stringify({ access_token: 'ya29.valid', expires_in: 3600 }), { status: 200 });
+            }
+            fcmCalls++;
+            return new Response(sc.body, { status: 404 });
+          }) as typeof fetch,
+        },
+      );
+
+      const repo = new NotificationRepository();
+      const service = new NotificationService(repo);
+      const worker = new NotificationDeliveryWorker(repo, provider, 'fcm-404-project-worker');
+
+      const recipientId = new Types.ObjectId();
+      await repo.upsertDeviceToken(recipientId, 'tok_valid_keep_1', DEVICE_PLATFORMS.ANDROID);
+      await repo.upsertDeviceToken(recipientId, 'tok_valid_keep_2', DEVICE_PLATFORMS.IOS);
+
+      await service.publishEvent({
+        recipientAccountId: recipientId,
+        notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+        title: 'Refund Processed',
+        body: 'Project 404 safety check',
+        idempotencyKey: `evt_proj_404_${sc.name.slice(0, 8)}`,
+      });
+
+      const batchRes = await worker.processPendingOutboxBatch(10);
+      assert.strictEqual(batchRes.deliveredCount, 0);
+      assert.strictEqual(batchRes.failedCount, 1);
+      assert.strictEqual(batchRes.invalidTokensCleanedCount, 0);
+      assert.strictEqual(fcmCalls, 1, 'Provider-level 404 must abort remaining tokens cleanly');
+
+      const [outboxItem] = Array.from(repo.inMemoryOutbox.values());
+      assert.strictEqual(outboxItem.status, NOTIFICATION_DELIVERY_STATUSES.PENDING);
+      assert.ok(outboxItem.lastError?.startsWith('FCM_PROJECT_OR_ENDPOINT_NOT_FOUND'));
+
+      const remainingActive = await repo.findActiveTokensByAccountId(recipientId);
+      assert.deepStrictEqual(remainingActive.sort(), ['tok_valid_keep_1', 'tok_valid_keep_2']);
+    }
+  });
+
+  it('9. Mixed tokens & provider auth/config separation: deactivates only explicit token errors, leaves 403 SENDER_ID_MISMATCH as provider failure', async () => {
+    const provider = new FirebaseNotificationProvider(
+      TEST_PROJECT_ID,
+      TEST_CLIENT_EMAIL,
+      TEST_RSA_PRIVATE_KEY,
+      false,
+      {
+        fetchFn: (async (url: any, init: any) => {
+          if (String(url).includes('oauth2.googleapis.com')) {
+            return new Response(JSON.stringify({ access_token: 'ya29.valid', expires_in: 3600 }), { status: 200 });
+          }
+          const payload = JSON.parse(init.body);
+          if (payload.message.token === 'tok_bad_400_field') {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 400,
+                  status: 'INVALID_ARGUMENT',
+                  details: [
+                    {
+                      fieldViolations: [{ field: 'message.token', description: 'Invalid registration token' }],
+                    },
+                  ],
+                },
+              }),
+              { status: 400 },
+            );
+          }
+          if (payload.message.token === 'tok_sender_mismatch') {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 403,
+                  status: 'PERMISSION_DENIED',
+                  details: [{ errorCode: 'SENDER_ID_MISMATCH' }],
+                },
+              }),
+              { status: 403 },
+            );
+          }
+          return new Response(
+            JSON.stringify({ name: `projects/${TEST_PROJECT_ID}/messages/msg_ok_mixed` }),
+            { status: 200 },
+          );
+        }) as typeof fetch,
+      },
+    );
+
+    // Part A: Mixed explicit 400 message.token invalidation + valid token
+    const mixedRes = await provider.sendPush({
+      deviceTokens: ['tok_bad_400_field', 'tok_good_mixed'],
+      title: 'Refund',
+      body: 'Mixed test',
+      idempotencyKey: 'evt_mixed_9a',
+    });
+    assert.strictEqual(mixedRes.success, true);
+    assert.strictEqual(mixedRes.deliveredCount, 1);
+    assert.deepStrictEqual(mixedRes.invalidTokens, ['tok_bad_400_field']);
+
+    // Part B: 403 SENDER_ID_MISMATCH treated as auth/config failure without deactivating tokens
+    const mismatchRes = await provider.sendPush({
+      deviceTokens: ['tok_sender_mismatch', 'tok_good_mixed'],
+      title: 'Refund',
+      body: 'Mismatch test',
+      idempotencyKey: 'evt_mixed_9b',
+    });
+    assert.strictEqual(mismatchRes.success, false);
+    assert.deepStrictEqual(mismatchRes.invalidTokens, []);
+    assert.ok(mismatchRes.error?.startsWith('FCM_AUTH_ERROR:HTTP_403:SENDER_ID_MISMATCH'));
+  });
 });

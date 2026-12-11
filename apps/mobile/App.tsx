@@ -20,12 +20,12 @@ export default function App() {
   return (
     <AuthProvider>
       <BookingProvider>
-        <NotificationProvider>
-          <NavigationProvider initialRoute="Explore">
+        <NavigationProvider initialRoute="Explore">
+          <NotificationProvider>
             <StatusBar style="light" backgroundColor={THEME_COLORS.FOREST_GREEN} />
             <AppNavigator />
-          </NavigationProvider>
-        </NotificationProvider>
+          </NotificationProvider>
+        </NavigationProvider>
       </BookingProvider>
     </AuthProvider>
   );

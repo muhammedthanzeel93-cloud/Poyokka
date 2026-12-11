@@ -242,18 +242,33 @@ export class FirebaseNotificationProvider implements INotificationProvider {
   private classifyHttpError(
     status: number,
     errBody: FcmErrorPayload | null,
-  ): { isInvalidToken: boolean; isAuthError: boolean; isRateLimit: boolean; errorCode: string } {
+  ): {
+    isInvalidToken: boolean;
+    isAuthError: boolean;
+    isRateLimit: boolean;
+    isProviderFatal: boolean;
+    errorCode: string;
+  } {
     const fcmDetails = errBody?.error?.details || [];
     const detailErrorCode = fcmDetails.find((d) => typeof d.errorCode === 'string')?.errorCode;
     const statusStr = errBody?.error?.status || '';
     const messageStr = (errBody?.error?.message || '').toLowerCase();
 
-    if (status === 401 || status === 403 || statusStr === 'UNAUTHENTICATED' || statusStr === 'PERMISSION_DENIED') {
+    if (
+      status === 401 ||
+      status === 403 ||
+      statusStr === 'UNAUTHENTICATED' ||
+      statusStr === 'PERMISSION_DENIED'
+    ) {
       return {
         isInvalidToken: false,
         isAuthError: true,
         isRateLimit: false,
-        errorCode: `FCM_AUTH_ERROR:HTTP_${status}`,
+        isProviderFatal: true,
+        errorCode:
+          detailErrorCode && detailErrorCode.length > 0
+            ? `FCM_AUTH_ERROR:HTTP_${status}:${detailErrorCode}`
+            : `FCM_AUTH_ERROR:HTTP_${status}`,
       };
     }
 
@@ -263,28 +278,46 @@ export class FirebaseNotificationProvider implements INotificationProvider {
         d.fieldViolations.some((fv) => fv.field === 'message.token'),
     );
 
-    if (
-      status === 404 ||
+    const hasExplicitTokenError =
       detailErrorCode === 'UNREGISTERED' ||
-      statusStr === 'NOT_FOUND' ||
       (status === 400 &&
         (pointsToTokenViolation ||
           messageStr.includes('not a valid fcm registration token') ||
-          messageStr.includes('registration token')))
-    ) {
+          messageStr.includes('invalid registration token') ||
+          (messageStr.includes('registration token') && messageStr.includes('invalid'))));
+
+    if (hasExplicitTokenError) {
       return {
         isInvalidToken: true,
         isAuthError: false,
         isRateLimit: false,
-        errorCode: detailErrorCode || 'FCM_TOKEN_UNREGISTERED',
+        isProviderFatal: false,
+        errorCode: detailErrorCode || 'FCM_TOKEN_INVALID',
       };
     }
 
-    if (status === 429 || detailErrorCode === 'QUOTA_EXCEEDED' || statusStr === 'RESOURCE_EXHAUSTED') {
+    // Generic HTTP 404 or NOT_FOUND without UNREGISTERED indicates a wrong project ID,
+    // wrong endpoint URL, or provider configuration issue — never deactivate device tokens for it.
+    if (status === 404 || statusStr === 'NOT_FOUND') {
+      return {
+        isInvalidToken: false,
+        isAuthError: false,
+        isRateLimit: false,
+        isProviderFatal: true,
+        errorCode: `FCM_PROJECT_OR_ENDPOINT_NOT_FOUND:HTTP_${status}`,
+      };
+    }
+
+    if (
+      status === 429 ||
+      detailErrorCode === 'QUOTA_EXCEEDED' ||
+      statusStr === 'RESOURCE_EXHAUSTED'
+    ) {
       return {
         isInvalidToken: false,
         isAuthError: false,
         isRateLimit: true,
+        isProviderFatal: true,
         errorCode: 'FCM_RATE_LIMITED:HTTP_429',
       };
     }
@@ -294,6 +327,7 @@ export class FirebaseNotificationProvider implements INotificationProvider {
         isInvalidToken: false,
         isAuthError: false,
         isRateLimit: false,
+        isProviderFatal: false,
         errorCode: `FCM_TRANSIENT_ERROR:HTTP_${status}`,
       };
     }
@@ -302,6 +336,7 @@ export class FirebaseNotificationProvider implements INotificationProvider {
       isInvalidToken: false,
       isAuthError: false,
       isRateLimit: false,
+      isProviderFatal: false,
       errorCode: `FCM_REJECTED:HTTP_${status}${detailErrorCode ? `:${detailErrorCode}` : ''}`,
     };
   }
@@ -490,7 +525,7 @@ export class FirebaseNotificationProvider implements INotificationProvider {
           invalidTokens.push(token);
         } else {
           fatalError = true;
-          if (classified.isRateLimit) {
+          if (classified.isProviderFatal || classified.isRateLimit) {
             failedCount += input.deviceTokens.length - (i + 1);
             break;
           }
