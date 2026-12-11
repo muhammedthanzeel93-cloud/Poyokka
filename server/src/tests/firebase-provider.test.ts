@@ -609,4 +609,56 @@ describe('FirebaseNotificationProvider & Live FCM HTTP v1 Dispatch Reliability',
     assert.deepStrictEqual(mismatchRes.invalidTokens, []);
     assert.ok(mismatchRes.error?.startsWith('FCM_AUTH_ERROR:HTTP_403:SENDER_ID_MISMATCH'));
   });
+
+  it('10. Rejects raw 64-hex APNs and Expo push tokens before contacting FCM HTTP v1 and flags them for cleanup while delivering valid tokens', async () => {
+    const fcmSentTokens: string[] = [];
+    const provider = new FirebaseNotificationProvider(
+      TEST_PROJECT_ID,
+      TEST_CLIENT_EMAIL,
+      TEST_RSA_PRIVATE_KEY,
+      false,
+      {
+        fetchFn: (async (url: any, init: any) => {
+          if (String(url).includes('oauth2.googleapis.com')) {
+            return new Response(JSON.stringify({ access_token: 'ya29.valid', expires_in: 3600 }), { status: 200 });
+          }
+          const payload = JSON.parse(init.body);
+          fcmSentTokens.push(payload.message.token);
+          return new Response(
+            JSON.stringify({ name: `projects/${TEST_PROJECT_ID}/messages/msg_ios_fcm_ok` }),
+            { status: 200 },
+          );
+        }) as typeof fetch,
+      },
+    );
+
+    const rawApnsHex = 'b'.repeat(64);
+    const expoTok = 'ExponentPushToken[not_valid_for_fcm]';
+    const validIosFcmTok = 'dK9x_ios_fcm:APA91b_real_fcm_ios_registration_token';
+
+    const repo = new NotificationRepository();
+    const service = new NotificationService(repo);
+    const worker = new NotificationDeliveryWorker(repo, provider, 'fcm-format-guard-worker');
+
+    const recipientId = new Types.ObjectId();
+    await repo.upsertDeviceToken(recipientId, rawApnsHex, DEVICE_PLATFORMS.IOS);
+    await repo.upsertDeviceToken(recipientId, expoTok, DEVICE_PLATFORMS.ANDROID);
+    await repo.upsertDeviceToken(recipientId, validIosFcmTok, DEVICE_PLATFORMS.IOS);
+
+    await service.publishEvent({
+      recipientAccountId: recipientId,
+      notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+      title: 'Refund Processed',
+      body: 'Cross-platform format check',
+      idempotencyKey: 'evt_apns_prefilter_10',
+    });
+
+    const batchRes = await worker.processPendingOutboxBatch(10);
+    assert.strictEqual(batchRes.deliveredCount, 1);
+    assert.strictEqual(batchRes.invalidTokensCleanedCount, 2);
+    assert.deepStrictEqual(fcmSentTokens, [validIosFcmTok]);
+
+    const active = await repo.findActiveTokensByAccountId(recipientId);
+    assert.deepStrictEqual(active, [validIosFcmTok]);
+  });
 });

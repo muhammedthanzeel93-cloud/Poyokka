@@ -2,10 +2,12 @@
  * Mobile Notification & Device Registration Service
  *
  * Handles:
- * - Native push notification permission checks via expo-notifications
- * - Native FCM device push token acquisition & token refresh lifecycle
- * - Device registration / unregistration with backend API
- * - Real app foreground, tap response, and cold-start listener lifecycle
+ * - Cross-platform FCM registration token acquisition:
+ *   - iOS: @react-native-firebase/messaging (APNs-to-FCM token mapping; raw APNs hex tokens rejected)
+ *   - Android: @react-native-firebase/messaging or expo-notifications getDevicePushTokenAsync()
+ * - Push notification permissions & Android notification channel setup
+ * - Token refresh, cold-start sync, and logout device unregistration
+ * - Real app foreground, background, tap response, and cold-start lifecycle listeners
  * - Durable display-before-ack client-side deduplication (at-least-once semantics)
  * - Deep-link payload validation and authoritative resource fetching
  */
@@ -14,11 +16,17 @@ import { api } from './api';
 import { secureStorage } from './secure-storage';
 import { RootScreenName } from '../navigation/types';
 
-function getPlatformOS(): 'ios' | 'android' {
+export type SupportedPlatformOS = 'ios' | 'android' | 'web' | 'unknown';
+
+function resolveRuntimePlatformOS(): SupportedPlatformOS {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const rn = require('react-native');
-    return rn?.Platform?.OS === 'ios' ? 'ios' : 'android';
+    const os = rn?.Platform?.OS;
+    if (os === 'ios' || os === 'android' || os === 'web') {
+      return os;
+    }
+    return 'android';
   } catch {
     return 'android';
   }
@@ -32,6 +40,7 @@ const SEEN_NOTIFICATION_EVENTS_KEY = 'kt_mobile_seen_notification_events';
 const MAX_SEEN_NOTIFICATION_EVENTS = 200;
 const MAX_HANDLED_RESPONSES = 100;
 const ANDROID_NOTIFICATION_CHANNEL_ID = 'kerala_tourism_alerts';
+const RAW_APNS_HEX_TOKEN_REGEX = /^[a-fA-F0-9]{64}$/;
 
 export interface NativeNotificationSubscription {
   remove(): void;
@@ -94,6 +103,42 @@ export interface INativeNotificationsModule {
   AndroidImportance?: { HIGH?: number; MAX?: number; DEFAULT?: number };
 }
 
+export interface NativeRemoteMessage {
+  messageId?: string;
+  collapseKey?: string;
+  data?: Record<string, unknown>;
+  notification?: {
+    title?: string;
+    body?: string;
+  };
+}
+
+export interface IFirebaseMessagingInstance {
+  isDeviceRegisteredForRemoteMessages?: boolean;
+  requestPermission?: () => Promise<number>;
+  hasPermission?: () => Promise<number>;
+  registerDeviceForRemoteMessages?: () => Promise<void>;
+  getToken?: () => Promise<string>;
+  deleteToken?: () => Promise<void>;
+  onTokenRefresh?: (listener: (token: string) => void) => () => void;
+  onMessage?: (listener: (message: NativeRemoteMessage) => void) => () => void;
+  onNotificationOpenedApp?: (listener: (message: NativeRemoteMessage) => void) => () => void;
+  getInitialNotification?: () => Promise<NativeRemoteMessage | null>;
+  setBackgroundMessageHandler?: (
+    handler: (message: NativeRemoteMessage) => Promise<void>,
+  ) => void;
+}
+
+export type IFirebaseMessagingFactory = (() => IFirebaseMessagingInstance) & {
+  AuthorizationStatus?: {
+    NOT_DETERMINED?: number;
+    DENIED?: number;
+    AUTHORIZED?: number;
+    PROVISIONAL?: number;
+    EPHEMERAL?: number;
+  };
+};
+
 export interface DeepLinkNavigationTarget {
   screen: RootScreenName;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -124,6 +169,9 @@ export interface PushLifecycleHandlers {
   onForegroundNotification?: (
     payload: IncomingPushNotificationPayload,
   ) => Promise<void> | void;
+  onBackgroundNotification?: (
+    payload: IncomingPushNotificationPayload,
+  ) => Promise<void> | void;
   onNotificationResponse?: (
     payload: IncomingPushNotificationPayload,
     context: PushNotificationResponseContext,
@@ -140,6 +188,16 @@ export class MobileNotificationService {
   private nativeModuleOverride: INativeNotificationsModule | null | undefined = undefined;
   private nativeModuleResolved = false;
   private cachedNativeModule: INativeNotificationsModule | null = null;
+
+  private firebaseMessagingOverride:
+    | IFirebaseMessagingFactory
+    | IFirebaseMessagingInstance
+    | null
+    | undefined = undefined;
+  private firebaseModuleResolved = false;
+  private cachedFirebaseFactory: IFirebaseMessagingFactory | null = null;
+
+  private platformOverrideForTesting: SupportedPlatformOS | null = null;
   private productionOverrideForTesting: boolean | null = null;
 
   private seenKeysCache: string[] | null = null;
@@ -149,12 +207,14 @@ export class MobileNotificationService {
 
   private handledResponseKeys: string[] = [];
   private handledResponseSet: Set<string> = new Set();
+  private inFlightResponseKeys: Set<string> = new Set();
 
   private lifecycleAttached = false;
   private coldStartChecked = false;
   private notificationHandlerConfigured = false;
+  private backgroundHandlerRegistered = false;
   private lifecycleHandlers: PushLifecycleHandlers = {};
-  private lifecycleSubscriptions: NativeNotificationSubscription[] = [];
+  private lifecycleCleanupFns: Array<() => void> = [];
   private registerPromise: Promise<string | null> | null = null;
 
   public isProductionRuntime(): boolean {
@@ -167,13 +227,37 @@ export class MobileNotificationService {
     return typeof process !== 'undefined' && process.env?.NODE_ENV === 'production';
   }
 
+  public getPlatformOS(): SupportedPlatformOS {
+    if (this.platformOverrideForTesting !== null) {
+      return this.platformOverrideForTesting;
+    }
+    return resolveRuntimePlatformOS();
+  }
+
+  public setPlatformForTesting(platform: SupportedPlatformOS | null): void {
+    this.platformOverrideForTesting = platform;
+  }
+
   public setProductionModeForTesting(isProd: boolean | null): void {
     this.productionOverrideForTesting = isProd;
   }
 
-  public setNativeModuleForTesting(mockNative: INativeNotificationsModule | null | undefined): void {
+  public setNativeModuleForTesting(
+    mockNative: INativeNotificationsModule | null | undefined,
+  ): void {
     this.nativeModuleOverride = mockNative;
     this.notificationHandlerConfigured = false;
+  }
+
+  public setFirebaseMessagingForTesting(
+    mockFirebase:
+      | IFirebaseMessagingFactory
+      | IFirebaseMessagingInstance
+      | null
+      | undefined,
+  ): void {
+    this.firebaseMessagingOverride = mockFirebase;
+    this.backgroundHandlerRegistered = false;
   }
 
   private getNativeModule(): INativeNotificationsModule | null {
@@ -197,6 +281,84 @@ export class MobileNotificationService {
 
     this.nativeModuleResolved = true;
     return this.cachedNativeModule;
+  }
+
+  private resolveFirebaseMessagingInstance(): {
+    instance: IFirebaseMessagingInstance | null;
+    configMissingError: string | null;
+  } {
+    if (this.firebaseMessagingOverride !== undefined) {
+      if (this.firebaseMessagingOverride === null) {
+        return { instance: null, configMissingError: null };
+      }
+      if (typeof this.firebaseMessagingOverride === 'function') {
+        try {
+          return {
+            instance: this.firebaseMessagingOverride(),
+            configMissingError: null,
+          };
+        } catch (err) {
+          return {
+            instance: null,
+            configMissingError: this.classifyFirebaseErrorCode(err),
+          };
+        }
+      }
+      return { instance: this.firebaseMessagingOverride, configMissingError: null };
+    }
+
+    if (!this.firebaseModuleResolved) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const raw = require('@react-native-firebase/messaging') as
+          | IFirebaseMessagingFactory
+          | { default?: IFirebaseMessagingFactory };
+        const factory =
+          typeof raw === 'function'
+            ? raw
+            : raw && typeof raw.default === 'function'
+              ? raw.default
+              : null;
+        this.cachedFirebaseFactory = factory;
+      } catch {
+        this.cachedFirebaseFactory = null;
+      }
+      this.firebaseModuleResolved = true;
+    }
+
+    if (!this.cachedFirebaseFactory) {
+      return { instance: null, configMissingError: null };
+    }
+
+    try {
+      return {
+        instance: this.cachedFirebaseFactory(),
+        configMissingError: null,
+      };
+    } catch (err) {
+      return {
+        instance: null,
+        configMissingError: this.classifyFirebaseErrorCode(err),
+      };
+    }
+  }
+
+  private classifyFirebaseErrorCode(err: unknown): string {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (
+      msg.includes('no firebase app') ||
+      msg.includes('[default]') ||
+      msg.includes('google-services') ||
+      msg.includes('googleservice-info') ||
+      msg.includes('firebase app') ||
+      msg.includes('default app')
+    ) {
+      return 'FIREBASE_NATIVE_CONFIG_MISSING';
+    }
+    if (msg.includes('unregistered') || msg.includes('apns') || msg.includes('remote notifications')) {
+      return 'IOS_REMOTE_NOTIFICATIONS_NOT_REGISTERED';
+    }
+    return 'NATIVE_TOKEN_ACQUISITION_FAILED';
   }
 
   /**
@@ -227,16 +389,22 @@ export class MobileNotificationService {
     this.volatileSeenKeys.clear();
     this.handledResponseKeys = [];
     this.handledResponseSet.clear();
+    this.inFlightResponseKeys.clear();
   }
 
   public resetLifecycleForTesting(): void {
     this.detachPushLifecycle();
     this.coldStartChecked = false;
     this.notificationHandlerConfigured = false;
+    this.backgroundHandlerRegistered = false;
     this.lastTokenError = null;
     this.nativeModuleOverride = undefined;
     this.nativeModuleResolved = false;
     this.cachedNativeModule = null;
+    this.firebaseMessagingOverride = undefined;
+    this.firebaseModuleResolved = false;
+    this.cachedFirebaseFactory = null;
+    this.platformOverrideForTesting = null;
     this.productionOverrideForTesting = null;
   }
 
@@ -245,15 +413,20 @@ export class MobileNotificationService {
   }
 
   public getActiveListenerCount(): number {
-    return this.lifecycleSubscriptions.length;
+    return this.lifecycleCleanupFns.length;
   }
 
-  private isValidNativePushToken(rawToken: unknown, tokenType?: unknown): string | null {
+  /**
+   * Validates that a token is usable by the backend FCM HTTP v1 endpoint.
+   * Rejects Expo push tokens, raw Apple APNs hex device tokens, empty strings,
+   * and production mock tokens.
+   */
+  public isValidFcmRegistrationToken(rawToken: unknown, tokenType?: unknown): string | null {
     if (typeof rawToken !== 'string') {
       return null;
     }
     const trimmed = rawToken.trim();
-    if (trimmed.length < 10) {
+    if (trimmed.length < 10 || trimmed.length > 500) {
       return null;
     }
     if (
@@ -261,6 +434,11 @@ export class MobileNotificationService {
       trimmed.startsWith('ExponentPushToken[') ||
       trimmed.startsWith('ExpoPushToken[')
     ) {
+      return null;
+    }
+    // expo-notifications returns a raw APNs device token when type === 'ios',
+    // and raw APNs device tokens are 64-character hex strings. Never send them to FCM.
+    if (tokenType === 'ios' || RAW_APNS_HEX_TOKEN_REGEX.test(trimmed)) {
       return null;
     }
     if (this.isProductionRuntime() && trimmed.startsWith('fcm_mobile_mock_')) {
@@ -293,6 +471,32 @@ export class MobileNotificationService {
       ...(messageId ? { messageId } : {}),
       ...(typeof content?.title === 'string' ? { title: content.title } : {}),
       ...(typeof content?.body === 'string' ? { body: content.body } : {}),
+      ...(Object.keys(normalizedData).length > 0 ? { data: normalizedData } : {}),
+    };
+  }
+
+  public normalizeFirebaseRemoteMessage(
+    remoteMessage?: NativeRemoteMessage | null,
+  ): IncomingPushNotificationPayload {
+    const normalizedData: Record<string, string | undefined> = {};
+    if (remoteMessage?.data && typeof remoteMessage.data === 'object') {
+      for (const [k, v] of Object.entries(remoteMessage.data)) {
+        if (v !== undefined && v !== null) {
+          normalizedData[k] = String(v);
+        }
+      }
+    }
+
+    return {
+      ...(typeof remoteMessage?.messageId === 'string'
+        ? { messageId: remoteMessage.messageId }
+        : {}),
+      ...(typeof remoteMessage?.notification?.title === 'string'
+        ? { title: remoteMessage.notification.title }
+        : {}),
+      ...(typeof remoteMessage?.notification?.body === 'string'
+        ? { body: remoteMessage.notification.body }
+        : {}),
       ...(Object.keys(normalizedData).length > 0 ? { data: normalizedData } : {}),
     };
   }
@@ -493,8 +697,14 @@ export class MobileNotificationService {
     return outcomePromise;
   }
 
-  private async ensureAndroidChannelConfigured(nativeMod: INativeNotificationsModule): Promise<void> {
-    if (getPlatformOS() !== 'android' || typeof nativeMod.setNotificationChannelAsync !== 'function') {
+  private async ensureAndroidChannelConfigured(
+    nativeMod: INativeNotificationsModule | null,
+  ): Promise<void> {
+    if (
+      this.getPlatformOS() !== 'android' ||
+      !nativeMod ||
+      typeof nativeMod.setNotificationChannelAsync !== 'function'
+    ) {
       return;
     }
     try {
@@ -513,26 +723,67 @@ export class MobileNotificationService {
   }
 
   /**
-   * Request push notification permission using expo-notifications.
-   * Fails closed ('denied' / false) if OS denies permission or native module is missing in production.
+   * Request push notification permission across iOS (@react-native-firebase/messaging + Expo)
+   * and Android (expo-notifications / RNFB).
+   * Fails closed ('denied' / false) on unsupported platforms, OS denial, or missing native SDKs in production.
    */
   public async requestPermission(): Promise<boolean> {
-    const nativeMod = this.getNativeModule();
+    const os = this.getPlatformOS();
+    if (os !== 'ios' && os !== 'android') {
+      this.permissionStatus = 'denied';
+      this.lastTokenError = 'UNSUPPORTED_PUSH_PLATFORM';
+      this.lifecycleHandlers.onPermissionChange?.(this.permissionStatus);
+      return false;
+    }
 
-    if (nativeMod) {
+    const { instance: fb, configMissingError } = this.resolveFirebaseMessagingInstance();
+    const expoMod = this.getNativeModule();
+
+    if (configMissingError) {
+      this.permissionStatus = 'denied';
+      this.lastTokenError = configMissingError;
+      this.lifecycleHandlers.onPermissionChange?.(this.permissionStatus);
+      return false;
+    }
+
+    if (fb || expoMod) {
       try {
-        await this.ensureAndroidChannelConfigured(nativeMod);
+        await this.ensureAndroidChannelConfigured(expoMod);
 
-        const existing = nativeMod.getPermissionsAsync
-          ? await nativeMod.getPermissionsAsync()
-          : undefined;
-        let granted =
-          existing?.granted === true || existing?.status === 'granted';
+        let granted = false;
 
-        if (!granted && nativeMod.requestPermissionsAsync) {
-          const requested = await nativeMod.requestPermissionsAsync();
-          granted =
-            requested?.granted === true || requested?.status === 'granted';
+        if (os === 'ios') {
+          if (fb && typeof fb.requestPermission === 'function') {
+            const fbStatus = await fb.requestPermission();
+            granted = fbStatus === 1 || fbStatus === 2 || fbStatus === 3;
+            if (granted && fb.registerDeviceForRemoteMessages && !fb.isDeviceRegisteredForRemoteMessages) {
+              await fb.registerDeviceForRemoteMessages();
+            }
+          } else if (expoMod) {
+            const existing = expoMod.getPermissionsAsync
+              ? await expoMod.getPermissionsAsync()
+              : undefined;
+            granted = existing?.granted === true || existing?.status === 'granted';
+            if (!granted && expoMod.requestPermissionsAsync) {
+              const requested = await expoMod.requestPermissionsAsync();
+              granted = requested?.granted === true || requested?.status === 'granted';
+            }
+          }
+        } else {
+          // Android: prefer expo-notifications for Android 13+ POST_NOTIFICATIONS, fallback to RNFB
+          if (expoMod) {
+            const existing = expoMod.getPermissionsAsync
+              ? await expoMod.getPermissionsAsync()
+              : undefined;
+            granted = existing?.granted === true || existing?.status === 'granted';
+            if (!granted && expoMod.requestPermissionsAsync) {
+              const requested = await expoMod.requestPermissionsAsync();
+              granted = requested?.granted === true || requested?.status === 'granted';
+            }
+          } else if (fb && typeof fb.requestPermission === 'function') {
+            const fbStatus = await fb.requestPermission();
+            granted = fbStatus === 1 || fbStatus === 2 || fbStatus === 3;
+          }
         }
 
         this.permissionStatus = granted ? 'granted' : 'denied';
@@ -544,6 +795,7 @@ export class MobileNotificationService {
           err instanceof Error ? err.message : String(err),
         );
         this.permissionStatus = 'denied';
+        this.lastTokenError = this.classifyFirebaseErrorCode(err);
         this.lifecycleHandlers.onPermissionChange?.(this.permissionStatus);
         return false;
       }
@@ -556,33 +808,116 @@ export class MobileNotificationService {
       return false;
     }
 
-    // Isolated non-production simulation fallback for headless tests & Expo Go without native module
+    // Isolated non-production simulation fallback for headless tests without native modules
     this.permissionStatus = 'granted';
     this.lifecycleHandlers.onPermissionChange?.(this.permissionStatus);
     return true;
   }
 
   /**
-   * Acquires the native device push token (FCM token on Android, APNs device token on iOS)
-   * using expo-notifications.
-   *
-   * Never generates mock tokens in production runtime; returns null on permission denial,
-   * unavailable native modules, or native acquisition failure.
+   * Acquires an authentic FCM registration token for Android or iOS:
+   * - iOS: strictly uses @react-native-firebase/messaging (APNs -> FCM token exchange).
+   *   Never sends raw APNs device tokens to the FCM backend.
+   * - Android: uses @react-native-firebase/messaging getToken() or expo-notifications getDevicePushTokenAsync().
+   * - Production / unsupported platforms fail closed without mock token generation.
    */
   public async getDeviceToken(): Promise<string | null> {
     this.lastTokenError = null;
+    const os = this.getPlatformOS();
     const isProd = this.isProductionRuntime();
-    const nativeMod = this.getNativeModule();
+
+    if (os !== 'ios' && os !== 'android') {
+      this.lastTokenError = 'UNSUPPORTED_PUSH_PLATFORM';
+      return null;
+    }
 
     if (this.permissionStatus === 'denied') {
       this.lastTokenError = 'PERMISSION_DENIED';
       return null;
     }
 
-    if (nativeMod && typeof nativeMod.getDevicePushTokenAsync === 'function') {
+    const { instance: fb, configMissingError } = this.resolveFirebaseMessagingInstance();
+    if (configMissingError) {
+      this.lastTokenError = configMissingError;
+      return null;
+    }
+
+    const expoMod = this.getNativeModule();
+
+    // 1. Primary path (both iOS & Android): @react-native-firebase/messaging yields genuine FCM token
+    if (fb && typeof fb.getToken === 'function') {
       try {
-        if (nativeMod.getPermissionsAsync) {
-          const perm = await nativeMod.getPermissionsAsync();
+        if (typeof fb.hasPermission === 'function') {
+          const authStatus = await fb.hasPermission();
+          if (authStatus === 0) {
+            this.permissionStatus = 'denied';
+            this.lastTokenError = 'PERMISSION_DENIED';
+            return null;
+          }
+          if (authStatus === 1 || authStatus === 2 || authStatus === 3) {
+            this.permissionStatus = 'granted';
+          } else if (this.permissionStatus !== 'granted' && os === 'ios') {
+            this.lastTokenError = 'PERMISSION_NOT_GRANTED';
+            return null;
+          }
+        }
+
+        if (os === 'ios' && fb.registerDeviceForRemoteMessages && !fb.isDeviceRegisteredForRemoteMessages) {
+          await fb.registerDeviceForRemoteMessages();
+        }
+
+        const fcmToken = await fb.getToken();
+        const validFcmToken = this.isValidFcmRegistrationToken(fcmToken, 'fcm');
+        if (!validFcmToken) {
+          this.lastTokenError = 'INVALID_NATIVE_PUSH_TOKEN';
+          return null;
+        }
+
+        await secureStorage
+          .setItemAsync(REGISTERED_DEVICE_TOKEN_KEY, validFcmToken)
+          .catch(() => {});
+        return validFcmToken;
+      } catch (err) {
+        this.lastTokenError = this.classifyFirebaseErrorCode(err);
+        console.warn(
+          '[NotificationService] Firebase Messaging token acquisition failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+        return null;
+      }
+    }
+
+    // 2. iOS Fail-Closed Guard: expo-notifications getDevicePushTokenAsync() returns raw APNs on iOS.
+    //    If @react-native-firebase/messaging is absent on iOS in native/prod runtime, refuse raw APNs.
+    if (os === 'ios') {
+      if (expoMod && typeof expoMod.getDevicePushTokenAsync === 'function') {
+        try {
+          const probe = await expoMod.getDevicePushTokenAsync();
+          if (
+            probe?.type === 'ios' ||
+            (typeof probe?.data === 'string' && RAW_APNS_HEX_TOKEN_REGEX.test(probe.data.trim()))
+          ) {
+            this.lastTokenError = 'IOS_RAW_APNS_TOKEN_REJECTED';
+            return null;
+          }
+        } catch {
+          // Ignore probe error; fall through to IOS_FCM_SDK_UNAVAILABLE
+        }
+        this.lastTokenError = 'IOS_FCM_SDK_UNAVAILABLE';
+        return null;
+      }
+      if (isProd) {
+        this.lastTokenError = 'IOS_FCM_SDK_UNAVAILABLE';
+        return null;
+      }
+      return this.acquireIsolatedDevOrTestToken();
+    }
+
+    // 3. Android Native Fallback via expo-notifications (getDevicePushTokenAsync returns FCM token on Android)
+    if (expoMod && typeof expoMod.getDevicePushTokenAsync === 'function') {
+      try {
+        if (expoMod.getPermissionsAsync) {
+          const perm = await expoMod.getPermissionsAsync();
           if (perm?.status === 'denied' && perm?.granted !== true) {
             this.permissionStatus = 'denied';
             this.lastTokenError = 'PERMISSION_DENIED';
@@ -596,8 +931,8 @@ export class MobileNotificationService {
           }
         }
 
-        const nativeResult = await nativeMod.getDevicePushTokenAsync();
-        const validNativeToken = this.isValidNativePushToken(
+        const nativeResult = await expoMod.getDevicePushTokenAsync();
+        const validNativeToken = this.isValidFcmRegistrationToken(
           nativeResult?.data,
           nativeResult?.type,
         );
@@ -644,7 +979,7 @@ export class MobileNotificationService {
     }
 
     const randomSuffix = Math.random().toString(36).substring(2, 10);
-    const os = getPlatformOS();
+    const os = this.getPlatformOS() === 'ios' ? 'ios' : 'android';
     const simulated = `fcm_mobile_mock_${os}_${Date.now()}_${randomSuffix}`;
     await secureStorage.setItemAsync(REGISTERED_DEVICE_TOKEN_KEY, simulated).catch(() => {});
     return simulated;
@@ -652,7 +987,7 @@ export class MobileNotificationService {
 
   /**
    * Registers the current native FCM token with the backend API.
-   * Deduplicates concurrent in-flight registrations and aborts safely if no valid token exists.
+   * Deduplicates concurrent in-flight registrations and aborts safely if no valid FCM token exists.
    */
   public async registerDeviceWithBackend(overrideToken?: string): Promise<string | null> {
     if (this.registerPromise && !overrideToken) {
@@ -661,19 +996,27 @@ export class MobileNotificationService {
 
     const executeRegistration = async (): Promise<string | null> => {
       try {
+        const os = this.getPlatformOS();
+        if (os !== 'ios' && os !== 'android') {
+          this.lastTokenError = 'UNSUPPORTED_PUSH_PLATFORM';
+          return null;
+        }
+
         if (this.permissionStatus === 'denied') {
           return null;
         }
 
         const token = overrideToken
-          ? this.isValidNativePushToken(overrideToken)
+          ? this.isValidFcmRegistrationToken(overrideToken, 'fcm')
           : await this.getDeviceToken();
 
         if (!token) {
+          if (overrideToken && !this.lastTokenError) {
+            this.lastTokenError = 'INVALID_NATIVE_PUSH_TOKEN';
+          }
           return null;
         }
 
-        const os = getPlatformOS();
         const platform = os === 'ios' ? 'IOS' : 'ANDROID';
         const existingDeviceId = await secureStorage
           .getItemAsync(REGISTERED_DEVICE_ID_KEY)
@@ -718,8 +1061,9 @@ export class MobileNotificationService {
   }
 
   public async handlePushTokenRefresh(newToken: string): Promise<string | null> {
-    const validated = this.isValidNativePushToken(newToken);
+    const validated = this.isValidFcmRegistrationToken(newToken, 'fcm');
     if (!validated) {
+      this.lastTokenError = 'INVALID_NATIVE_PUSH_TOKEN';
       return null;
     }
     await secureStorage.setItemAsync(REGISTERED_DEVICE_TOKEN_KEY, validated).catch(() => {});
@@ -747,6 +1091,7 @@ export class MobileNotificationService {
       await secureStorage.deleteItemAsync(REGISTERED_DEVICE_TOKEN_KEY).catch(() => {});
       this.handledResponseKeys = [];
       this.handledResponseSet.clear();
+      this.inFlightResponseKeys.clear();
     }
   }
 
@@ -781,59 +1126,98 @@ export class MobileNotificationService {
     }
   }
 
-  private async handleNativeResponseEvent(
-    response: NativeExpoNotificationResponse,
-    isColdStart: boolean,
-  ): Promise<void> {
-    if (!response?.notification) {
-      return;
-    }
-
-    const payload = this.normalizeNativeNotification(response.notification);
-    const dedupKey = this.extractDeduplicationKey(payload);
-    const actionIdentifier = response.actionIdentifier || 'DEFAULT';
-    const rawIdentifier = response.notification.request?.identifier;
-    const responseKey = `${rawIdentifier || dedupKey || `anon_${response.notification.date ?? 0}`}:${actionIdentifier}`;
-
-    if (this.handledResponseSet.has(responseKey)) {
-      return;
-    }
-
-    // Route through ingestIncomingNotification first so background/cold-start deliveries update inbox & dedup store
+  private async handleBackgroundEvent(payload: IncomingPushNotificationPayload): Promise<void> {
     try {
       await this.ingestIncomingNotification(payload, async (accepted) => {
-        await this.lifecycleHandlers.onForegroundNotification?.(accepted);
+        if (this.lifecycleHandlers.onBackgroundNotification) {
+          await this.lifecycleHandlers.onBackgroundNotification(accepted);
+        } else {
+          await this.lifecycleHandlers.onForegroundNotification?.(accepted);
+        }
       });
     } catch (err) {
       console.warn(
-        '[NotificationService] Push response ingestion error:',
+        '[NotificationService] Background push ingestion failed (retryable):',
         err instanceof Error ? err.message : String(err),
       );
     }
+  }
 
-    if (this.lifecycleHandlers.onNotificationResponse) {
+  private async handleNormalizedResponseEvent(
+    payload: IncomingPushNotificationPayload,
+    actionIdentifier: string,
+    rawIdentifier: string | undefined,
+    fallbackDate: number | undefined,
+    isColdStart: boolean,
+  ): Promise<void> {
+    const dedupKey = this.extractDeduplicationKey(payload);
+    // Prefer shared event/notification/message key so dual RNFB + Expo tap callbacks never double-navigate
+    const canonicalId = dedupKey || rawIdentifier || `anon_${fallbackDate ?? 0}`;
+    const responseKey = `${canonicalId}:${actionIdentifier}`;
+
+    if (this.handledResponseSet.has(responseKey) || this.inFlightResponseKeys.has(responseKey)) {
+      return;
+    }
+
+    this.inFlightResponseKeys.add(responseKey);
+    try {
       try {
-        await this.lifecycleHandlers.onNotificationResponse(payload, {
-          actionIdentifier,
-          responseKey,
-          isColdStart,
+        await this.ingestIncomingNotification(payload, async (accepted) => {
+          await this.lifecycleHandlers.onForegroundNotification?.(accepted);
         });
-        this.trackHandledResponseKey(responseKey);
       } catch (err) {
         console.warn(
-          '[NotificationService] Notification tap navigation handler failed:',
+          '[NotificationService] Push response ingestion error:',
           err instanceof Error ? err.message : String(err),
         );
       }
-    } else {
-      this.trackHandledResponseKey(responseKey);
+
+      if (this.lifecycleHandlers.onNotificationResponse) {
+        try {
+          await this.lifecycleHandlers.onNotificationResponse(payload, {
+            actionIdentifier,
+            responseKey,
+            isColdStart,
+          });
+          this.trackHandledResponseKey(responseKey);
+        } catch (err) {
+          console.warn(
+            '[NotificationService] Notification tap navigation handler failed:',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      } else {
+        this.trackHandledResponseKey(responseKey);
+      }
+    } finally {
+      this.inFlightResponseKeys.delete(responseKey);
     }
   }
 
   /**
-   * Attaches real application push listeners (foreground receipt, tap response, token refresh,
-   * and cold-start notification response recovery). Safe across component remounts/rerenders:
-   * prevents duplicate native subscriptions and updates handlers in place.
+   * Registers the headless Firebase background message handler when available.
+   */
+  public registerBackgroundMessageHandler(): boolean {
+    if (this.backgroundHandlerRegistered) {
+      return true;
+    }
+    const { instance: fb } = this.resolveFirebaseMessagingInstance();
+    if (!fb || typeof fb.setBackgroundMessageHandler !== 'function') {
+      return false;
+    }
+    fb.setBackgroundMessageHandler(async (remoteMessage) => {
+      const payload = this.normalizeFirebaseRemoteMessage(remoteMessage);
+      await this.handleBackgroundEvent(payload);
+    });
+    this.backgroundHandlerRegistered = true;
+    return true;
+  }
+
+  /**
+   * Attaches real application push listeners across both expo-notifications and
+   * @react-native-firebase/messaging (foreground receipt, background handler,
+   * notification tap response, token refresh, and cold-start recovery).
+   * Safe across component remounts/rerenders: prevents duplicate subscriptions.
    */
   public attachPushLifecycle(handlers: PushLifecycleHandlers): () => void {
     this.lifecycleHandlers = handlers;
@@ -843,86 +1227,180 @@ export class MobileNotificationService {
     }
 
     this.lifecycleAttached = true;
-    const nativeMod = this.getNativeModule();
-    if (!nativeMod) {
-      return () => this.detachPushLifecycle();
-    }
+    const expoMod = this.getNativeModule();
+    const { instance: fb } = this.resolveFirebaseMessagingInstance();
 
-    if (!this.notificationHandlerConfigured && typeof nativeMod.setNotificationHandler === 'function') {
-      nativeMod.setNotificationHandler({
-        handleNotification: async () => ({
-          shouldShowAlert: true,
-          shouldPlaySound: true,
-          shouldSetBadge: true,
-        }),
-      });
-      this.notificationHandlerConfigured = true;
-    }
-
-    void this.ensureAndroidChannelConfigured(nativeMod);
-
-    if (typeof nativeMod.addNotificationReceivedListener === 'function') {
-      const sub = nativeMod.addNotificationReceivedListener((notification) => {
-        const payload = this.normalizeNativeNotification(notification);
-        void this.handleForegroundEvent(payload);
-      });
-      if (sub && typeof sub.remove === 'function') {
-        this.lifecycleSubscriptions.push(sub);
+    if (expoMod) {
+      if (
+        !this.notificationHandlerConfigured &&
+        typeof expoMod.setNotificationHandler === 'function'
+      ) {
+        expoMod.setNotificationHandler({
+          handleNotification: async () => ({
+            shouldShowAlert: true,
+            shouldPlaySound: true,
+            shouldSetBadge: true,
+          }),
+        });
+        this.notificationHandlerConfigured = true;
       }
-    }
 
-    if (typeof nativeMod.addNotificationResponseReceivedListener === 'function') {
-      const sub = nativeMod.addNotificationResponseReceivedListener((response) => {
-        void this.handleNativeResponseEvent(response, false);
-      });
-      if (sub && typeof sub.remove === 'function') {
-        this.lifecycleSubscriptions.push(sub);
-      }
-    }
+      void this.ensureAndroidChannelConfigured(expoMod);
 
-    if (typeof nativeMod.addPushTokenListener === 'function') {
-      const sub = nativeMod.addPushTokenListener((tokenInfo) => {
-        const refreshed = this.isValidNativePushToken(tokenInfo?.data, tokenInfo?.type);
-        if (!refreshed) {
-          return;
+      if (typeof expoMod.addNotificationReceivedListener === 'function') {
+        const sub = expoMod.addNotificationReceivedListener((notification) => {
+          const payload = this.normalizeNativeNotification(notification);
+          void this.handleForegroundEvent(payload);
+        });
+        if (sub && typeof sub.remove === 'function') {
+          this.lifecycleCleanupFns.push(() => sub.remove());
         }
-        if (this.lifecycleHandlers.onTokenRefresh) {
-          void this.lifecycleHandlers.onTokenRefresh(refreshed);
-        } else {
-          void this.handlePushTokenRefresh(refreshed);
-        }
-      });
-      if (sub && typeof sub.remove === 'function') {
-        this.lifecycleSubscriptions.push(sub);
       }
-    }
 
-    if (!this.coldStartChecked && typeof nativeMod.getLastNotificationResponseAsync === 'function') {
-      this.coldStartChecked = true;
-      void nativeMod
-        .getLastNotificationResponseAsync()
-        .then((lastResponse) => {
-          if (lastResponse && this.lifecycleAttached) {
-            return this.handleNativeResponseEvent(lastResponse, true);
+      if (typeof expoMod.addNotificationResponseReceivedListener === 'function') {
+        const sub = expoMod.addNotificationResponseReceivedListener((response) => {
+          if (!response?.notification) {
+            return;
           }
-          return undefined;
-        })
-        .catch((err) => {
-          console.warn(
-            '[NotificationService] Failed to inspect cold-start notification response:',
-            err instanceof Error ? err.message : String(err),
+          const payload = this.normalizeNativeNotification(response.notification);
+          void this.handleNormalizedResponseEvent(
+            payload,
+            response.actionIdentifier || 'DEFAULT',
+            response.notification.request?.identifier,
+            response.notification.date,
+            false,
           );
         });
+        if (sub && typeof sub.remove === 'function') {
+          this.lifecycleCleanupFns.push(() => sub.remove());
+        }
+      }
+
+      if (typeof expoMod.addPushTokenListener === 'function') {
+        const sub = expoMod.addPushTokenListener((tokenInfo) => {
+          const refreshed = this.isValidFcmRegistrationToken(tokenInfo?.data, tokenInfo?.type);
+          if (!refreshed) {
+            return;
+          }
+          if (this.lifecycleHandlers.onTokenRefresh) {
+            void this.lifecycleHandlers.onTokenRefresh(refreshed);
+          } else {
+            void this.handlePushTokenRefresh(refreshed);
+          }
+        });
+        if (sub && typeof sub.remove === 'function') {
+          this.lifecycleCleanupFns.push(() => sub.remove());
+        }
+      }
+    }
+
+    if (fb) {
+      this.registerBackgroundMessageHandler();
+
+      if (typeof fb.onMessage === 'function') {
+        const unsub = fb.onMessage((remoteMessage) => {
+          const payload = this.normalizeFirebaseRemoteMessage(remoteMessage);
+          void this.handleForegroundEvent(payload);
+        });
+        if (typeof unsub === 'function') {
+          this.lifecycleCleanupFns.push(unsub);
+        }
+      }
+
+      if (typeof fb.onNotificationOpenedApp === 'function') {
+        const unsub = fb.onNotificationOpenedApp((remoteMessage) => {
+          const payload = this.normalizeFirebaseRemoteMessage(remoteMessage);
+          void this.handleNormalizedResponseEvent(
+            payload,
+            'DEFAULT',
+            remoteMessage?.messageId,
+            undefined,
+            false,
+          );
+        });
+        if (typeof unsub === 'function') {
+          this.lifecycleCleanupFns.push(unsub);
+        }
+      }
+
+      if (typeof fb.onTokenRefresh === 'function') {
+        const unsub = fb.onTokenRefresh((newToken) => {
+          const refreshed = this.isValidFcmRegistrationToken(newToken, 'fcm');
+          if (!refreshed) {
+            return;
+          }
+          if (this.lifecycleHandlers.onTokenRefresh) {
+            void this.lifecycleHandlers.onTokenRefresh(refreshed);
+          } else {
+            void this.handlePushTokenRefresh(refreshed);
+          }
+        });
+        if (typeof unsub === 'function') {
+          this.lifecycleCleanupFns.push(unsub);
+        }
+      }
+    }
+
+    if (!this.coldStartChecked) {
+      this.coldStartChecked = true;
+
+      if (fb && typeof fb.getInitialNotification === 'function') {
+        void fb
+          .getInitialNotification()
+          .then((initialMessage) => {
+            if (initialMessage && this.lifecycleAttached) {
+              const payload = this.normalizeFirebaseRemoteMessage(initialMessage);
+              return this.handleNormalizedResponseEvent(
+                payload,
+                'DEFAULT',
+                initialMessage.messageId,
+                undefined,
+                true,
+              );
+            }
+            return undefined;
+          })
+          .catch((err) => {
+            console.warn(
+              '[NotificationService] Failed to inspect Firebase cold-start notification:',
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+      }
+
+      if (expoMod && typeof expoMod.getLastNotificationResponseAsync === 'function') {
+        void expoMod
+          .getLastNotificationResponseAsync()
+          .then((lastResponse) => {
+            if (lastResponse?.notification && this.lifecycleAttached) {
+              const payload = this.normalizeNativeNotification(lastResponse.notification);
+              return this.handleNormalizedResponseEvent(
+                payload,
+                lastResponse.actionIdentifier || 'DEFAULT',
+                lastResponse.notification.request?.identifier,
+                lastResponse.notification.date,
+                true,
+              );
+            }
+            return undefined;
+          })
+          .catch((err) => {
+            console.warn(
+              '[NotificationService] Failed to inspect Expo cold-start notification response:',
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+      }
     }
 
     return () => this.detachPushLifecycle();
   }
 
   public detachPushLifecycle(): void {
-    const subs = this.lifecycleSubscriptions.splice(0, this.lifecycleSubscriptions.length);
-    for (const sub of subs) {
+    const cleanups = this.lifecycleCleanupFns.splice(0, this.lifecycleCleanupFns.length);
+    for (const cleanup of cleanups) {
       try {
-        sub.remove();
+        cleanup();
       } catch {
         // Ignore teardown errors
       }

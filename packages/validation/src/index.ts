@@ -2326,7 +2326,26 @@ export const registerDeviceSchema = z
       .max(100, 'Device ID cannot exceed 100 characters')
       .optional(),
   })
-  .strict({ message: 'Unrecognized fields in device registration request' });
+  .strict({ message: 'Unrecognized fields in device registration request' })
+  .superRefine((val, ctx) => {
+    const trimmed = val.deviceToken.trim();
+    if (
+      trimmed.startsWith('ExponentPushToken[') ||
+      trimmed.startsWith('ExpoPushToken[')
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['deviceToken'],
+        message: 'Expo push tokens are not supported; register a native FCM registration token',
+      });
+    } else if (/^[a-fA-F0-9]{64}$/.test(trimmed)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['deviceToken'],
+        message: 'Raw APNs hex device tokens are not compatible with FCM HTTP v1; register an FCM registration token',
+      });
+    }
+  });
 
 export type RegisterDeviceInput = z.infer<typeof registerDeviceSchema>;
 

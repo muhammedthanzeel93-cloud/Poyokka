@@ -458,6 +458,19 @@ export class FirebaseNotificationProvider implements INotificationProvider {
       }
 
       const token = input.deviceTokens[i];
+      const trimmedToken = typeof token === 'string' ? token.trim() : '';
+      if (
+        !trimmedToken ||
+        trimmedToken.startsWith('ExponentPushToken[') ||
+        trimmedToken.startsWith('ExpoPushToken[') ||
+        /^[a-fA-F0-9]{64}$/.test(trimmedToken)
+      ) {
+        invalidTokens.push(token);
+        failedCount++;
+        lastError = 'FCM_UNSUPPORTED_TOKEN_FORMAT';
+        continue;
+      }
+
       const fcmRequestBody = {
         message: {
           token,

@@ -326,4 +326,34 @@ describe('Device Registration & Management Security Suite (Day 26)', () => {
     assert.equal(res.status, 404);
     assert.equal(testNotifRepo.devices.get(devB._id.toString()).isActive, true, 'Tourist B device must remain active');
   });
+
+  it('8. POST /api/v1/tourist/devices - Rejects raw 64-hex APNs and Expo tokens with 400 while accepting valid iOS FCM token', async () => {
+    const rawApnsRes = await dispatchRequest(app, 'POST', '/api/v1/tourist/devices', {
+      token: tokenA,
+      body: {
+        deviceToken: 'c'.repeat(64),
+        platform: DEVICE_PLATFORMS.IOS,
+      },
+    });
+    assert.equal(rawApnsRes.status, 400);
+
+    const expoRes = await dispatchRequest(app, 'POST', '/api/v1/tourist/devices', {
+      token: tokenA,
+      body: {
+        deviceToken: 'ExponentPushToken[test_invalid_token]',
+        platform: DEVICE_PLATFORMS.ANDROID,
+      },
+    });
+    assert.equal(expoRes.status, 400);
+
+    const iosFcmRes = await dispatchRequest(app, 'POST', '/api/v1/tourist/devices', {
+      token: tokenA,
+      body: {
+        deviceToken: 'dK9x_ios_fcm_tok:APA91b_ios_valid_fcm_token_xyz',
+        platform: DEVICE_PLATFORMS.IOS,
+      },
+    });
+    assert.equal(iosFcmRes.status, 201);
+    assert.equal(iosFcmRes.body.data.device.platform, 'IOS');
+  });
 });

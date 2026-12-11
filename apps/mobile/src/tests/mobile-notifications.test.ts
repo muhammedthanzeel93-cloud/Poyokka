@@ -7,11 +7,13 @@ import test, { describe, beforeEach, afterEach } from 'node:test';
 import { api } from '../services/api';
 import { authService } from '../services/auth.service';
 import {
+  IFirebaseMessagingInstance,
   INativeNotificationsModule,
   MobileNotificationService,
   mobileNotificationService,
   NativeExpoNotification,
   NativeExpoNotificationResponse,
+  NativeRemoteMessage,
 } from '../services/notification.service';
 import { secureStorage } from '../services/secure-storage';
 import { NOTIFICATION_TYPES } from '@kerala-tourism/constants';
@@ -857,5 +859,339 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     } finally {
       (secureStorage as any).setItemAsync = origSet;
     }
+  });
+
+  test('13. Platform token lifecycle: iOS FCM via RNFB, raw APNs rejection, missing Firebase config, unsupported platform fail-closed, app-restart re-registration, and logout', async () => {
+    const registrations: Array<{ deviceToken: string; platform: string }> = [];
+    const unregisteredIds: string[] = [];
+
+    global.fetch = async (url: any, init: any) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/tourist/devices') && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        registrations.push({ deviceToken: body.deviceToken, platform: body.platform });
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: { device: { id: `dev_${body.platform.toLowerCase()}_1`, platform: body.platform } },
+          }),
+        } as any;
+      }
+      if (urlStr.includes('/api/v1/tourist/devices/') && init?.method === 'DELETE') {
+        unregisteredIds.push(urlStr.split('/').pop() || '');
+        return { ok: true, status: 200, json: async () => ({ success: true }) } as any;
+      }
+      if (urlStr.includes('/api/v1/auth/refresh')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              accessToken: 'refreshed_jwt_after_restart',
+              refreshToken: 'rotated_refresh_after_restart',
+            },
+          }),
+        } as any;
+      }
+      if (urlStr.includes('/api/v1/auth/logout')) {
+        return { ok: true, status: 200, json: async () => ({ success: true }) } as any;
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    };
+
+    // 1. iOS with @react-native-firebase/messaging acquires genuine FCM token (not APNs hex)
+    let iosRemoteRegistered = false;
+    const iosRefreshHolder: { cb: ((tok: string) => void) | null } = { cb: null };
+    const iosFcmInstance: IFirebaseMessagingInstance = {
+      isDeviceRegisteredForRemoteMessages: false,
+      requestPermission: async () => 1, // AUTHORIZED
+      hasPermission: async () => 1,
+      registerDeviceForRemoteMessages: async () => {
+        iosRemoteRegistered = true;
+        iosFcmInstance.isDeviceRegisteredForRemoteMessages = true;
+      },
+      getToken: async () => 'dK9x_ios_fcm_token:APA91b_ios_authentic_fcm_tok_001',
+      onTokenRefresh: (cb) => {
+        iosRefreshHolder.cb = cb;
+        return () => {
+          iosRefreshHolder.cb = null;
+        };
+      },
+    };
+
+    mobileNotificationService.setPlatformForTesting('ios');
+    mobileNotificationService.setProductionModeForTesting(true);
+    mobileNotificationService.setFirebaseMessagingForTesting(() => iosFcmInstance);
+
+    const iosPerm = await mobileNotificationService.requestPermission();
+    assert.equal(iosPerm, true);
+    assert.equal(iosRemoteRegistered, true);
+
+    const iosToken = await mobileNotificationService.getDeviceToken();
+    assert.equal(iosToken, 'dK9x_ios_fcm_token:APA91b_ios_authentic_fcm_tok_001');
+
+    const iosDeviceId = await mobileNotificationService.registerDeviceWithBackend();
+    assert.equal(iosDeviceId, 'dev_ios_1');
+    assert.deepEqual(registrations[0], {
+      deviceToken: 'dK9x_ios_fcm_token:APA91b_ios_authentic_fcm_tok_001',
+      platform: 'IOS',
+    });
+
+    // iOS token rotation triggers re-registration
+    const detachIos = mobileNotificationService.attachPushLifecycle({});
+    assert.ok(iosRefreshHolder.cb);
+    iosRefreshHolder.cb('dK9x_ios_fcm_token:APA91b_ios_rotated_fcm_tok_002');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(registrations[1], {
+      deviceToken: 'dK9x_ios_fcm_token:APA91b_ios_rotated_fcm_tok_002',
+      platform: 'IOS',
+    });
+    detachIos();
+
+    // 2. iOS WITHOUT RNFB but WITH expo-notifications returning raw 64-hex APNs token MUST FAIL CLOSED
+    const rawApnsHex = 'a'.repeat(64);
+    mobileNotificationService.setFirebaseMessagingForTesting(null);
+    mobileNotificationService.setNativeModuleForTesting({
+      getPermissionsAsync: async () => ({ status: 'granted', granted: true }),
+      getDevicePushTokenAsync: async () => ({ type: 'ios', data: rawApnsHex }),
+    });
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'IOS_RAW_APNS_TOKEN_REJECTED');
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(), null);
+    assert.equal(registrations.length, 2, 'Raw APNs token must NEVER be sent to backend');
+
+    // Also direct override of raw APNs or Expo token rejected cleanly
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(rawApnsHex), null);
+    assert.equal(
+      await mobileNotificationService.registerDeviceWithBackend('ExponentPushToken[abc123def456]'),
+      null,
+    );
+
+    // 3. Missing Firebase native configuration fails closed with FIREBASE_NATIVE_CONFIG_MISSING
+    mobileNotificationService.setNativeModuleForTesting(null);
+    mobileNotificationService.setFirebaseMessagingForTesting(() => {
+      throw new Error("No Firebase App '[DEFAULT]' has been created - call firebase.initializeApp()");
+    });
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'FIREBASE_NATIVE_CONFIG_MISSING');
+
+    // 4. Unsupported platform (web) fails closed
+    mobileNotificationService.setPlatformForTesting('web');
+    assert.equal(await mobileNotificationService.requestPermission(), false);
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+
+    // 5. Cold-start app restart session restoration re-registers Android RNFB FCM token & logout cleans up
+    mobileNotificationService.setPlatformForTesting('android');
+    mobileNotificationService.setPermissionStatusForTesting('granted');
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      hasPermission: async () => 1,
+      getToken: async () => 'fcm_android_restart_token:APA91b_android_fcm_003',
+    }));
+    await secureStorage.setItemAsync('kt_mobile_refresh_token', 'persisted_refresh_tok');
+    await secureStorage.setItemAsync(
+      'kt_mobile_account_data',
+      JSON.stringify({ id: 'acc_restart', email: 'r@example.com', accountType: 'TOURIST', status: 'ACTIVE' }),
+    );
+
+    const initialized = await authService.initialize();
+    assert.equal(initialized, true);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(registrations[2], {
+      deviceToken: 'fcm_android_restart_token:APA91b_android_fcm_003',
+      platform: 'ANDROID',
+    });
+
+    await authService.logout();
+    assert.ok(unregisteredIds.includes('dev_android_1'));
+    assert.equal(await secureStorage.getItemAsync('kt_mobile_registered_device_token'), null);
+    assert.equal(await secureStorage.getItemAsync('kt_mobile_registered_device_id'), null);
+  });
+
+  test('14. Dual-SDK notification lifecycle: RNFB foreground, background handler, tap, cold-start getInitialNotification, auth deferral, refund deep-link, and deduplication', async () => {
+    const fgEvents: string[] = [];
+    const bgEvents: string[] = [];
+    const navCalls: Array<{ screen: string; bookingId?: string }> = [];
+
+    const onMessageHolder: { cb: ((m: NativeRemoteMessage) => void) | null } = { cb: null };
+    const onOpenedHolder: { cb: ((m: NativeRemoteMessage) => void) | null } = { cb: null };
+    const bgHandlerHolder: { cb: ((m: NativeRemoteMessage) => Promise<void>) | null } = { cb: null };
+    const expoFgHolder: { cb: ((n: NativeExpoNotification) => void) | null } = { cb: null };
+    const expoRespHolder: { cb: ((r: NativeExpoNotificationResponse) => void) | null } = { cb: null };
+
+    let unsubscribeCount = 0;
+
+    mobileNotificationService.setPlatformForTesting('ios');
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      onMessage: (cb) => {
+        onMessageHolder.cb = cb;
+        return () => {
+          unsubscribeCount++;
+          onMessageHolder.cb = null;
+        };
+      },
+      onNotificationOpenedApp: (cb) => {
+        onOpenedHolder.cb = cb;
+        return () => {
+          unsubscribeCount++;
+          onOpenedHolder.cb = null;
+        };
+      },
+      onTokenRefresh: () => () => {
+        unsubscribeCount++;
+      },
+      getInitialNotification: async () => ({
+        messageId: 'fcm_msg_cold_refund_1',
+        notification: { title: 'Refund Processed', body: '₹5000.00 refunded' },
+        data: {
+          eventId: 'evt_refund_cold_14',
+          notificationId: 'notif_refund_14',
+          notificationType: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+          route: 'booking_details',
+          bookingId: 'bk_refund_900',
+        },
+      }),
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb;
+      },
+    }));
+
+    mobileNotificationService.setNativeModuleForTesting({
+      setNotificationHandler: () => {},
+      addNotificationReceivedListener: (cb) => {
+        expoFgHolder.cb = cb;
+        return {
+          remove: () => {
+            unsubscribeCount++;
+            expoFgHolder.cb = null;
+          },
+        };
+      },
+      addNotificationResponseReceivedListener: (cb) => {
+        expoRespHolder.cb = cb;
+        return {
+          remove: () => {
+            unsubscribeCount++;
+            expoRespHolder.cb = null;
+          },
+        };
+      },
+      addPushTokenListener: () => ({
+        remove: () => {
+          unsubscribeCount++;
+        },
+      }),
+      getLastNotificationResponseAsync: async () => null,
+    });
+
+    global.fetch = async (url: any) => {
+      if (String(url).includes('/api/v1/tourist/bookings/bk_refund_900')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: { id: 'bk_refund_900', status: 'CANCELLED' },
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    // Simulate AuthProvider initializing concurrently on cold start before deep-link resolution
+    let authReady = false;
+    const deferredTaps: Array<Record<string, string | undefined> | undefined> = [];
+
+    const detach = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: (p) => {
+        fgEvents.push(p.data?.eventId || p.messageId || '');
+      },
+      onBackgroundNotification: (p) => {
+        bgEvents.push(p.data?.eventId || p.messageId || '');
+      },
+      onNotificationResponse: async (p) => {
+        if (!authReady) {
+          deferredTaps.push(p.data);
+          return;
+        }
+        const target = await mobileNotificationService.resolveDeepLinkTarget(p.data);
+        navCalls.push({ screen: target.screen, bookingId: target.params?.bookingId });
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Cold-start notification ingested once, navigation deferred until auth finishes
+    assert.deepEqual(fgEvents, ['evt_refund_cold_14']);
+    assert.equal(deferredTaps.length, 1);
+    assert.equal(navCalls.length, 0);
+
+    // Flush deferred cold-start tap after AuthProvider finishes restoring session
+    authReady = true;
+    const coldTarget = await mobileNotificationService.resolveDeepLinkTarget(deferredTaps[0]);
+    navCalls.push({ screen: coldTarget.screen, bookingId: coldTarget.params?.bookingId });
+    assert.deepEqual(navCalls[0], { screen: 'BookingDetails', bookingId: 'bk_refund_900' });
+
+    // Dual-SDK foreground receipt (RNFB onMessage + Expo listener with same eventId) runs ONCE
+    assert.ok(onMessageHolder.cb);
+    assert.ok(expoFgHolder.cb);
+    onMessageHolder.cb({
+      messageId: 'fcm_msg_fg_dup_1',
+      notification: { title: 'Partial Refund', body: '₹1500.00 refunded' },
+      data: { eventId: 'evt_dual_fg_14', bookingId: 'bk_refund_900', route: 'booking_details' },
+    });
+    expoFgHolder.cb({
+      request: {
+        identifier: 'expo_wrapper_uuid_1',
+        content: {
+          title: 'Partial Refund',
+          body: '₹1500.00 refunded',
+          data: { eventId: 'evt_dual_fg_14', bookingId: 'bk_refund_900', route: 'booking_details' },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(fgEvents, ['evt_refund_cold_14', 'evt_dual_fg_14']);
+
+    // Background data receipt via setBackgroundMessageHandler routes through ingestIncomingNotification
+    assert.ok(bgHandlerHolder.cb);
+    await bgHandlerHolder.cb({
+      messageId: 'fcm_msg_bg_14',
+      notification: { title: 'Refund Completed', body: 'Tap to inspect' },
+      data: { eventId: 'evt_bg_refund_14', route: 'booking_details', bookingId: 'bk_refund_900' },
+    });
+    assert.deepEqual(bgEvents, ['evt_bg_refund_14']);
+
+    // Dual tap callbacks for background notification (RNFB onNotificationOpenedApp + Expo response listener) navigate ONCE
+    assert.ok(onOpenedHolder.cb);
+    assert.ok(expoRespHolder.cb);
+    onOpenedHolder.cb({
+      messageId: 'fcm_msg_bg_14',
+      notification: { title: 'Refund Completed', body: 'Tap to inspect' },
+      data: { eventId: 'evt_bg_refund_14', route: 'booking_details', bookingId: 'bk_refund_900' },
+    });
+    expoRespHolder.cb({
+      actionIdentifier: 'DEFAULT',
+      notification: {
+        request: {
+          identifier: 'expo_diff_uuid_bg_14',
+          content: {
+            title: 'Refund Completed',
+            body: 'Tap to inspect',
+            data: { eventId: 'evt_bg_refund_14', route: 'booking_details', bookingId: 'bk_refund_900' },
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(navCalls.length, 2);
+    assert.deepEqual(navCalls[1], { screen: 'BookingDetails', bookingId: 'bk_refund_900' });
+
+    // Clean teardown removes ALL 6 listeners (3 Expo + 3 RNFB)
+    detach();
+    assert.equal(unsubscribeCount, 6);
+    assert.equal(mobileNotificationService.getActiveListenerCount(), 0);
   });
 });

@@ -14,7 +14,12 @@
     "ios": {
       "supportsTablet": false,
       "bundleIdentifier": "gov.kerala.tourism",
-      "buildNumber": "1"
+      "buildNumber": "1",
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "remote-notification"
+        ]
+      }
     },
     "android": {
       "package": "gov.kerala.tourism",
@@ -30,6 +35,16 @@
       ]
     },
     "plugins": [
+      "@react-native-firebase/app",
+      "@react-native-firebase/messaging",
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "useFrameworks": "static"
+          }
+        }
+      ],
       [
         "expo-notifications",
         {
