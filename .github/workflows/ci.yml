@@ -153,4 +153,3 @@ jobs:
 
       - name: Run npm audit (high/critical alerts)
         run: npm audit --omit=dev --audit-level=high
-        continue-on-error: true

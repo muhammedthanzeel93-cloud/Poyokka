@@ -15,6 +15,11 @@ import {
   NativeExpoNotificationResponse,
   NativeRemoteMessage,
 } from '../services/notification.service';
+import {
+  initializeMobileAppEntry,
+  isMobileAppEntryBootstrapped,
+  resetMobileAppEntryForTests,
+} from '../bootstrap/pushEntry';
 import { secureStorage } from '../services/secure-storage';
 import { NOTIFICATION_TYPES } from '@kerala-tourism/constants';
 
@@ -23,6 +28,8 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
 
   beforeEach(() => {
     secureStorage.resetForTesting();
+    resetMobileAppEntryForTests();
+    mobileNotificationService.resetLifecycleForTesting();
     mobileNotificationService.resetDeduplicationCacheForTesting();
     mobileNotificationService.setMockToken(null);
     mobileNotificationService.setPermissionStatusForTesting('undetermined');
@@ -36,6 +43,7 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
 
   afterEach(() => {
     global.fetch = originalFetch;
+    resetMobileAppEntryForTests();
     mobileNotificationService.resetLifecycleForTesting();
     mobileNotificationService.resetDeduplicationCacheForTesting();
     mobileNotificationService.setMockToken(null);
@@ -1105,6 +1113,15 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     let authReady = false;
     const deferredTaps: Array<Record<string, string | undefined> | undefined> = [];
 
+    // Register background handler outside React component lifecycle via app entry bootstrap
+    assert.equal(Boolean(bgHandlerHolder.cb), false);
+    const entryBoot = initializeMobileAppEntry({
+      registerRootComponent: () => {},
+      appComponent: () => null,
+    });
+    assert.equal(entryBoot.backgroundHandlerRegistered, true);
+    assert.ok(bgHandlerHolder.cb);
+
     const detach = mobileNotificationService.attachPushLifecycle({
       onForegroundNotification: (p) => {
         fgEvents.push(p.data?.eventId || p.messageId || '');
@@ -1193,5 +1210,200 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     detach();
     assert.equal(unsubscribeCount, 6);
     assert.equal(mobileNotificationService.getActiveListenerCount(), 0);
+  });
+
+  test('15. Entry-point background handler registration precedes registerRootComponent and deduplicates', async () => {
+    const order: string[] = [];
+    let bgRegCount = 0;
+
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      registerDeviceForRemoteMessages: async () => {},
+      getToken: async () => 'fcm_entry_order_token_15',
+      setBackgroundMessageHandler: () => {
+        bgRegCount++;
+        order.push('setBackgroundMessageHandler');
+      },
+      onMessage: () => () => {},
+      onNotificationOpenedApp: () => () => {},
+      onTokenRefresh: () => () => {},
+      getInitialNotification: async () => null,
+    }));
+
+    assert.equal(isMobileAppEntryBootstrapped(), false);
+    const first = initializeMobileAppEntry({
+      registerRootComponent: () => {
+        order.push('registerRootComponent');
+      },
+      appComponent: () => null,
+    });
+
+    assert.deepEqual(first, {
+      alreadyBootstrapped: false,
+      backgroundHandlerRegistered: true,
+      rootComponentRegistered: true,
+    });
+    assert.deepEqual(order, ['setBackgroundMessageHandler', 'registerRootComponent']);
+    assert.equal(bgRegCount, 1);
+
+    // Repeating entry bootstrap or calling registerBackgroundMessageHandler directly must not re-register
+    const second = initializeMobileAppEntry({
+      registerRootComponent: () => {
+        order.push('unexpectedSecondRoot');
+      },
+      appComponent: () => null,
+    });
+    assert.equal(second.alreadyBootstrapped, true);
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.equal(bgRegCount, 1);
+
+    // Mounting React UI lifecycle must not register a duplicate background handler
+    const detach = mobileNotificationService.attachPushLifecycle({});
+    assert.equal(bgRegCount, 1);
+    detach();
+  });
+
+  test('16. Headless background push handler persists bounded event without React context or navigation', async () => {
+    const bgHandlerHolder: { cb: ((msg: NativeRemoteMessage) => Promise<void>) | null } = { cb: null };
+    const onOpenedHolder: { cb: ((msg: NativeRemoteMessage) => void) | null } = { cb: null };
+    let fgHandlerCalls = 0;
+    const navigated: string[] = [];
+
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      registerDeviceForRemoteMessages: async () => {},
+      getToken: async () => 'fcm_headless_token_16',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb;
+      },
+      onNotificationOpenedApp: (cb) => {
+        onOpenedHolder.cb = cb;
+        return () => {};
+      },
+    }));
+
+    // Bootstrap ONLY entry point (no NotificationContext / attachPushLifecycle mounted)
+    const entry = initializeMobileAppEntry({
+      registerRootComponent: () => {},
+      appComponent: () => null,
+    });
+    assert.equal(entry.backgroundHandlerRegistered, true);
+    assert.equal(mobileNotificationService.getActiveListenerCount(), 0);
+    assert.ok(bgHandlerHolder.cb);
+
+    // Deliver background FCM message with extra non-whitelisted fields
+    await bgHandlerHolder.cb({
+      messageId: 'fcm_msg_bg_headless_16',
+      notification: { title: 'Refund Processed', body: '₹2400.00 settled' },
+      data: {
+        eventId: 'evt_headless_bg_16',
+        notificationId: 'notif_16',
+        route: 'booking_details',
+        bookingId: 'bk_headless_16',
+        type: NOTIFICATION_TYPES.PAYMENT_REFUNDED,
+        accessTokenLeak: 'must_not_persist',
+      },
+    });
+
+    // Duplicate delivery with identical eventId must be deduplicated cleanly
+    await bgHandlerHolder.cb({
+      messageId: 'fcm_msg_bg_headless_16_dup',
+      notification: { title: 'Refund Processed', body: '₹2400.00 settled' },
+      data: {
+        eventId: 'evt_headless_bg_16',
+        bookingId: 'bk_headless_16',
+      },
+    });
+
+    const pending = await mobileNotificationService.getPendingBackgroundNotifications();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].eventId, 'evt:evt_headless_bg_16');
+    assert.equal(pending[0].data?.bookingId, 'bk_headless_16');
+    assert.equal((pending[0].data as Record<string, unknown>)?.accessTokenLeak, undefined);
+    assert.equal(fgHandlerCalls, 0);
+    assert.equal(navigated.length, 0);
+
+    // Later UI mount + tap callback still navigates cleanly without falsely suppressing tap
+    global.fetch = async (url: any) => {
+      if (String(url).includes('/api/v1/tourist/bookings/bk_headless_16')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: { id: 'bk_headless_16', status: 'CANCELLED' } }),
+        } as any;
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const detach = mobileNotificationService.attachPushLifecycle({
+      onForegroundNotification: () => {
+        fgHandlerCalls++;
+      },
+      onNotificationResponse: async (payload) => {
+        const target = await mobileNotificationService.resolveDeepLinkTarget(payload.data);
+        navigated.push(`${target.screen}:${target.params?.bookingId}`);
+      },
+    });
+    assert.ok(onOpenedHolder.cb);
+    onOpenedHolder.cb({
+      messageId: 'fcm_msg_bg_headless_16',
+      data: {
+        eventId: 'evt_headless_bg_16',
+        route: 'booking_details',
+        bookingId: 'bk_headless_16',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(navigated, ['BookingDetails:bk_headless_16']);
+    detach();
+  });
+
+  test('17. Headless background storage write failure preserves retryability without unhandled crash', async () => {
+    const bgHandlerHolder: { cb: ((msg: NativeRemoteMessage) => Promise<void>) | null } = { cb: null };
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      registerDeviceForRemoteMessages: async () => {},
+      getToken: async () => 'fcm_headless_retry_17',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    const origSet = secureStorage.setItemAsync.bind(secureStorage);
+    let failWrites = true;
+    (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+      async (k: string, v: string) => {
+        if (failWrites && k === 'kt_mobile_pending_background_notifications') {
+          throw new Error('Encrypted storage temporarily locked');
+        }
+        return origSet(k, v);
+      };
+
+    try {
+      await bgHandlerHolder.cb({
+        messageId: 'fcm_msg_bg_retry_17',
+        notification: { title: 'Refund', body: 'Retrying' },
+        data: { eventId: 'evt_bg_retry_17', bookingId: 'bk_17' },
+      });
+
+      assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
+
+      // Restore storage and retry same eventId — must not have been marked seen during failed persistence
+      failWrites = false;
+      await bgHandlerHolder.cb({
+        messageId: 'fcm_msg_bg_retry_17',
+        notification: { title: 'Refund', body: 'Retrying' },
+        data: { eventId: 'evt_bg_retry_17', bookingId: 'bk_17' },
+      });
+
+      const persisted = await mobileNotificationService.getPendingBackgroundNotifications();
+      assert.equal(persisted.length, 1);
+      assert.equal(persisted[0].eventId, 'evt:evt_bg_retry_17');
+    } finally {
+      (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+        origSet;
+    }
   });
 });

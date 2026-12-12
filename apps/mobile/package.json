@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Tourist Mobile Application for Kerala Tourism Ecosystem",
   "private": true,
-  "main": "App.tsx",
+  "main": "index.ts",
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",

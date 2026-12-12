@@ -37,7 +37,9 @@ export type PermissionStatus = 'undetermined' | 'granted' | 'denied';
 const REGISTERED_DEVICE_ID_KEY = 'kt_mobile_registered_device_id';
 const REGISTERED_DEVICE_TOKEN_KEY = 'kt_mobile_registered_device_token';
 const SEEN_NOTIFICATION_EVENTS_KEY = 'kt_mobile_seen_notification_events';
+const BACKGROUND_PENDING_NOTIFICATIONS_KEY = 'kt_mobile_pending_background_notifications';
 const MAX_SEEN_NOTIFICATION_EVENTS = 200;
+const MAX_BACKGROUND_PENDING_NOTIFICATIONS = 50;
 const MAX_HANDLED_RESPONSES = 100;
 const ANDROID_NOTIFICATION_CHANNEL_ID = 'kerala_tourism_alerts';
 const RAW_APNS_HEX_TOKEN_REGEX = /^[a-fA-F0-9]{64}$/;
@@ -159,6 +161,15 @@ export interface PushIngestionResult {
   payload: IncomingPushNotificationPayload;
 }
 
+export interface PersistedBackgroundNotificationRecord {
+  eventId: string | null;
+  messageId?: string;
+  title?: string;
+  body?: string;
+  data?: Record<string, string | undefined>;
+  receivedAt: string;
+}
+
 export interface PushNotificationResponseContext {
   actionIdentifier: string;
   responseKey: string;
@@ -213,6 +224,7 @@ export class MobileNotificationService {
   private coldStartChecked = false;
   private notificationHandlerConfigured = false;
   private backgroundHandlerRegistered = false;
+  private backgroundPersistMutex: Promise<void> = Promise.resolve();
   private lifecycleHandlers: PushLifecycleHandlers = {};
   private lifecycleCleanupFns: Array<() => void> = [];
   private registerPromise: Promise<string | null> | null = null;
@@ -369,6 +381,10 @@ export class MobileNotificationService {
       throw new Error('Mock push tokens are prohibited in production runtime');
     }
     this.mockToken = token;
+  }
+
+  public isBackgroundMessageHandlerRegistered(): boolean {
+    return this.backgroundHandlerRegistered;
   }
 
   public getPermissionStatus(): PermissionStatus {
@@ -1126,14 +1142,124 @@ export class MobileNotificationService {
     }
   }
 
+  private sanitizeBackgroundNotificationData(
+    data?: Record<string, string | undefined>,
+  ): Record<string, string | undefined> | undefined {
+    if (!data) {
+      return undefined;
+    }
+    const allowedKeys = new Set([
+      'eventId',
+      'notificationId',
+      'route',
+      'bookingId',
+      'paymentId',
+      'refundId',
+      'type',
+    ]);
+    const sanitized: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (allowedKeys.has(k) && typeof v === 'string' && v.trim().length > 0) {
+        sanitized[k] = v.trim();
+      }
+    }
+    return Object.keys(sanitized).length > 0 ? sanitized : undefined;
+  }
+
+  private async persistBackgroundNotificationRecord(
+    payload: IncomingPushNotificationPayload,
+  ): Promise<void> {
+    let resolveOp!: () => void;
+    let rejectOp!: (err: unknown) => void;
+    const opPromise = new Promise<void>((resolve, reject) => {
+      resolveOp = resolve;
+      rejectOp = reject;
+    });
+
+    const previous = this.backgroundPersistMutex;
+    this.backgroundPersistMutex = previous
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          let existing: PersistedBackgroundNotificationRecord[] = [];
+          const raw = await secureStorage.getItemAsync(BACKGROUND_PENDING_NOTIFICATIONS_KEY);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) {
+                existing = parsed.filter(
+                  (item): item is PersistedBackgroundNotificationRecord =>
+                    Boolean(item && typeof item === 'object' && typeof item.receivedAt === 'string'),
+                );
+              }
+            } catch {
+              existing = [];
+            }
+          }
+
+          const dedupKey = this.extractDeduplicationKey(payload);
+          const sanitizedData = this.sanitizeBackgroundNotificationData(payload.data);
+          const record: PersistedBackgroundNotificationRecord = {
+            eventId: dedupKey,
+            ...(payload.messageId ? { messageId: payload.messageId } : {}),
+            ...(payload.title ? { title: payload.title } : {}),
+            ...(payload.body ? { body: payload.body } : {}),
+            ...(sanitizedData ? { data: sanitizedData } : {}),
+            receivedAt: new Date().toISOString(),
+          };
+
+          const filtered = dedupKey
+            ? existing.filter((entry) => entry.eventId !== dedupKey)
+            : existing;
+          const bounded = [...filtered, record].slice(-MAX_BACKGROUND_PENDING_NOTIFICATIONS);
+
+          await secureStorage.setItemAsync(
+            BACKGROUND_PENDING_NOTIFICATIONS_KEY,
+            JSON.stringify(bounded),
+          );
+          resolveOp();
+        } catch (err) {
+          rejectOp(err);
+        }
+      });
+
+    return opPromise;
+  }
+
+  public async getPendingBackgroundNotifications(): Promise<
+    PersistedBackgroundNotificationRecord[]
+  > {
+    try {
+      const raw = await secureStorage.getItemAsync(BACKGROUND_PENDING_NOTIFICATIONS_KEY);
+      if (!raw) {
+        return [];
+      }
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter(
+            (item): item is PersistedBackgroundNotificationRecord =>
+              Boolean(item && typeof item === 'object' && typeof item.receivedAt === 'string'),
+          )
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public async clearPendingBackgroundNotifications(): Promise<void> {
+    await secureStorage.deleteItemAsync(BACKGROUND_PENDING_NOTIFICATIONS_KEY).catch(() => {});
+  }
+
+  /**
+   * Headless background push handler invoked outside the mounted React UI lifecycle.
+   * Deduplicates via `eventId` and durably persists bounded event metadata without
+   * falling back to UI foreground handlers or triggering navigation.
+   */
   private async handleBackgroundEvent(payload: IncomingPushNotificationPayload): Promise<void> {
     try {
       await this.ingestIncomingNotification(payload, async (accepted) => {
-        if (this.lifecycleHandlers.onBackgroundNotification) {
-          await this.lifecycleHandlers.onBackgroundNotification(accepted);
-        } else {
-          await this.lifecycleHandlers.onForegroundNotification?.(accepted);
-        }
+        await this.persistBackgroundNotificationRecord(accepted);
+        await this.lifecycleHandlers.onBackgroundNotification?.(accepted);
       });
     } catch (err) {
       console.warn(
@@ -1295,8 +1421,6 @@ export class MobileNotificationService {
     }
 
     if (fb) {
-      this.registerBackgroundMessageHandler();
-
       if (typeof fb.onMessage === 'function') {
         const unsub = fb.onMessage((remoteMessage) => {
           const payload = this.normalizeFirebaseRemoteMessage(remoteMessage);
