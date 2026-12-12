@@ -14,6 +14,7 @@ import {
   NativeExpoNotification,
   NativeExpoNotificationResponse,
   NativeRemoteMessage,
+  resolveRuntimePlatformOS,
 } from '../services/notification.service';
 import {
   initializeMobileAppEntry,
@@ -30,6 +31,7 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     secureStorage.resetForTesting();
     resetMobileAppEntryForTests();
     mobileNotificationService.resetLifecycleForTesting();
+    mobileNotificationService.setPlatformForTesting('android');
     mobileNotificationService.resetDeduplicationCacheForTesting();
     mobileNotificationService.setMockToken(null);
     mobileNotificationService.setPermissionStatusForTesting('undetermined');
@@ -45,6 +47,7 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     global.fetch = originalFetch;
     resetMobileAppEntryForTests();
     mobileNotificationService.resetLifecycleForTesting();
+    mobileNotificationService.setPlatformForTesting('android');
     mobileNotificationService.resetDeduplicationCacheForTesting();
     mobileNotificationService.setMockToken(null);
     secureStorage.resetForTesting();
@@ -1405,5 +1408,106 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
       (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
         origSet;
     }
+  });
+
+  test('18. Fail-closed platform detection: unknown, unsupported runtime, web, iOS, and Android', async () => {
+    // 1. Direct runtime resolver must NEVER default to android on errors or unrecognized OS values
+    assert.equal(resolveRuntimePlatformOS(() => { throw new Error('Cannot find module react-native'); }), 'unknown');
+    assert.equal(resolveRuntimePlatformOS(() => ({ Platform: { OS: 'macos' } })), 'unknown');
+    assert.equal(resolveRuntimePlatformOS(() => ({ Platform: { OS: undefined } })), 'unknown');
+    assert.equal(resolveRuntimePlatformOS(() => ({})), 'unknown');
+    assert.equal(resolveRuntimePlatformOS(() => ({ Platform: { OS: 'web' } })), 'web');
+    assert.equal(resolveRuntimePlatformOS(() => ({ Platform: { OS: 'ios' } })), 'ios');
+    assert.equal(resolveRuntimePlatformOS(() => ({ Platform: { OS: 'android' } })), 'android');
+
+    let fetchCalled = 0;
+    global.fetch = async (url: any, init: any) => {
+      fetchCalled++;
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/tourist/devices') && init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            success: true,
+            data: {
+              device: {
+                id: `dev_${body.platform.toLowerCase()}_18`,
+                platform: body.platform,
+                deviceId: body.deviceId,
+                isActive: true,
+              },
+            },
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected fetch URL: ${urlStr}`);
+    };
+
+    // 2. Default Node execution without platform override resolves to 'unknown' and fails closed even in dev/test mode
+    mobileNotificationService.setPlatformForTesting(null);
+    mobileNotificationService.setProductionModeForTesting(false);
+    mobileNotificationService.setMockToken('fcm_mock_token_1234567890');
+    assert.equal(mobileNotificationService.getPlatformOS(), 'unknown');
+
+    assert.equal(await mobileNotificationService.requestPermission(), false);
+    assert.equal(mobileNotificationService.getPermissionStatus(), 'denied');
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(), null);
+    assert.equal(
+      await mobileNotificationService.registerDeviceWithBackend('valid_fcm_override_token_18'),
+      null,
+    );
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+
+    assert.equal(
+      await mobileNotificationService.handlePushTokenRefresh('valid_fcm_refresh_token_18'),
+      null,
+    );
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+    assert.equal(await secureStorage.getItemAsync('kt_mobile_registered_device_token'), null);
+    assert.equal(fetchCalled, 0);
+
+    // 3. Explicit 'web' platform must likewise fail closed without mock token or backend registration
+    mobileNotificationService.setPlatformForTesting('web');
+    mobileNotificationService.setPermissionStatusForTesting('undetermined');
+    assert.equal(await mobileNotificationService.requestPermission(), false);
+    assert.equal(mobileNotificationService.getLastTokenError(), 'UNSUPPORTED_PUSH_PLATFORM');
+    assert.equal(await mobileNotificationService.getDeviceToken(), null);
+    assert.equal(
+      await mobileNotificationService.registerDeviceWithBackend('valid_fcm_web_override_18'),
+      null,
+    );
+    assert.equal(
+      await mobileNotificationService.handlePushTokenRefresh('valid_fcm_web_refresh_18'),
+      null,
+    );
+    assert.equal(fetchCalled, 0);
+
+    // 4. iOS & Android with native RNFB succeed cleanly and register respective platform types
+    mobileNotificationService.setPlatformForTesting('ios');
+    mobileNotificationService.setPermissionStatusForTesting('undetermined');
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      registerDeviceForRemoteMessages: async () => {},
+      getToken: async () => 'ios_fcm_native_token_18_abcdef123456',
+    }));
+    assert.equal(await mobileNotificationService.requestPermission(), true);
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(), 'dev_ios_18');
+
+    mobileNotificationService.setPlatformForTesting('android');
+    mobileNotificationService.setPermissionStatusForTesting('undetermined');
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'android_fcm_native_token_18_abcdef123456',
+    }));
+    assert.equal(await mobileNotificationService.requestPermission(), true);
+    assert.equal(await mobileNotificationService.registerDeviceWithBackend(), 'dev_android_18');
+    assert.equal(fetchCalled, 2);
   });
 });

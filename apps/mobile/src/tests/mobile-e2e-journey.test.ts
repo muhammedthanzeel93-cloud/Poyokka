@@ -35,12 +35,15 @@ describe('DAY 27 — Mobile Application End-to-End Integration Journey', () => {
   beforeEach(() => {
     secureStorage.resetForTesting();
     razorpayAdapter.setMockHandler(null);
+    mobileNotificationService.resetLifecycleForTesting();
+    mobileNotificationService.setPlatformForTesting('android');
     mobileNotificationService.setPermissionStatusForTesting('undetermined');
     mobileNotificationService.setMockToken(null);
   });
 
   afterEach(() => {
     global.fetch = originalFetch;
+    mobileNotificationService.resetLifecycleForTesting();
   });
 
   test('Complete Mobile Tourist Journey: Login -> Availability -> Hold -> Checkout -> Verification -> Notifications -> Deep-Link -> Logout', async () => {

@@ -18,17 +18,21 @@ import { RootScreenName } from '../navigation/types';
 
 export type SupportedPlatformOS = 'ios' | 'android' | 'web' | 'unknown';
 
-function resolveRuntimePlatformOS(): SupportedPlatformOS {
-  try {
+export function resolveRuntimePlatformOS(
+  runtimeModuleLoader: () => unknown = () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const rn = require('react-native');
+    return require('react-native');
+  },
+): SupportedPlatformOS {
+  try {
+    const rn = runtimeModuleLoader() as { Platform?: { OS?: unknown } } | null | undefined;
     const os = rn?.Platform?.OS;
     if (os === 'ios' || os === 'android' || os === 'web') {
       return os;
     }
-    return 'android';
+    return 'unknown';
   } catch {
-    return 'android';
+    return 'unknown';
   }
 }
 
@@ -981,6 +985,12 @@ export class MobileNotificationService {
   }
 
   private async acquireIsolatedDevOrTestToken(): Promise<string> {
+    const os = this.getPlatformOS();
+    if (os !== 'ios' && os !== 'android') {
+      this.lastTokenError = 'UNSUPPORTED_PUSH_PLATFORM';
+      throw new Error('UNSUPPORTED_PUSH_PLATFORM');
+    }
+
     if (this.mockToken) {
       return this.mockToken;
     }
@@ -995,7 +1005,6 @@ export class MobileNotificationService {
     }
 
     const randomSuffix = Math.random().toString(36).substring(2, 10);
-    const os = this.getPlatformOS() === 'ios' ? 'ios' : 'android';
     const simulated = `fcm_mobile_mock_${os}_${Date.now()}_${randomSuffix}`;
     await secureStorage.setItemAsync(REGISTERED_DEVICE_TOKEN_KEY, simulated).catch(() => {});
     return simulated;
@@ -1077,6 +1086,11 @@ export class MobileNotificationService {
   }
 
   public async handlePushTokenRefresh(newToken: string): Promise<string | null> {
+    const os = this.getPlatformOS();
+    if (os !== 'ios' && os !== 'android') {
+      this.lastTokenError = 'UNSUPPORTED_PUSH_PLATFORM';
+      return null;
+    }
     const validated = this.isValidFcmRegistrationToken(newToken, 'fcm');
     if (!validated) {
       this.lastTokenError = 'INVALID_NATIVE_PUSH_TOKEN';
