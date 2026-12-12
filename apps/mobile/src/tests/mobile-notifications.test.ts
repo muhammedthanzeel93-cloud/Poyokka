@@ -1396,7 +1396,8 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
         (err: unknown) =>
           err instanceof BackgroundPushError &&
           err.code === 'BACKGROUND_PERSISTENCE_FAILED' &&
-          err.message.includes('Encrypted storage temporarily locked'),
+          err.operation === 'persist_record' &&
+          !err.message.includes('Encrypted storage temporarily locked'),
       );
 
       assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
@@ -1783,6 +1784,195 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
       assert.equal(joinedLogs.includes('SecretTitle'), false);
     } finally {
       console.warn = origWarn;
+      (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+        origSet;
+      detach();
+    }
+  });
+
+  test('23. Background error sanitization: redacts tokens, payment secrets, and notification bodies from logs and getLastBackgroundError() while preserving recovery', async () => {
+    const bgHandlerHolder: { cb: ((remoteMessage: unknown) => Promise<void>) | null } = { cb: null };
+
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'fcm_token_sanitization_23',
+      onTokenRefresh: () => () => undefined,
+      onMessage: () => () => undefined,
+      onNotificationOpenedApp: () => () => undefined,
+      getInitialNotification: async () => null,
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb as (remoteMessage: unknown) => Promise<void>;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(' '));
+    };
+
+    const origGet = secureStorage.getItemAsync.bind(secureStorage);
+    const origSet = secureStorage.setItemAsync.bind(secureStorage);
+    let failMode: 'read_dedup' | 'persist_record' | 'write_dedup' | 'none' = 'read_dedup';
+    let failHandler = false;
+
+    const readSecret = 'Bearer SECRET_READ_BEARER_TOKEN_401 rzp_live_READ_SECRET_999';
+    const persistSecret = 'Bearer SECRET_WRITE_BEARER_TOKEN_402 rzp_live_WRITE_SECRET_888';
+    const dedupSecret = 'Bearer SECRET_DEDUP_BEARER_TOKEN_403 rzp_live_DEDUP_SECRET_777';
+    const handlerSecret = 'Bearer SECRET_HANDLER_TOKEN_404 rzp_live_HANDLER_SECRET_666';
+    const bodyText = 'CONFIDENTIAL_REFUND_BODY_RS_15000';
+
+    (secureStorage as unknown as { getItemAsync: (k: string) => Promise<string | null> }).getItemAsync =
+      async (k: string) => {
+        if (failMode === 'read_dedup' && k === 'kt_mobile_seen_notification_events') {
+          throw new Error(`Storage read error: ${readSecret} body=${bodyText}`);
+        }
+        return origGet(k);
+      };
+
+    (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+      async (k: string, v: string) => {
+        if (failMode === 'persist_record' && k === 'kt_mobile_pending_background_notifications') {
+          throw new Error(`Storage write error: ${persistSecret} body=${bodyText}`);
+        }
+        if (failMode === 'write_dedup' && k === 'kt_mobile_seen_notification_events') {
+          throw new Error(`Dedup write error: ${dedupSecret} body=${bodyText}`);
+        }
+        return origSet(k, v);
+      };
+
+    const detach = mobileNotificationService.attachPushLifecycle({
+      onBackgroundNotification: async () => {
+        if (failHandler) {
+          throw new Error(`Handler failure: ${handlerSecret} body=${bodyText}`);
+        }
+      },
+    });
+
+    try {
+      // 1. Storage read failure during dedup check
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_sanitize_read_23',
+            notification: { title: 'Refund', body: bodyText },
+            data: { eventId: 'evt_sanitize_read_23', bookingId: 'bk_23a' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError &&
+          err.code === 'BACKGROUND_PERSISTENCE_FAILED' &&
+          err.operation === 'read_dedup' &&
+          !err.message.includes('SECRET_READ_BEARER_TOKEN_401'),
+      );
+      const readDiag = mobileNotificationService.getLastBackgroundError();
+      assert.ok(readDiag);
+      assert.equal(readDiag.code, 'BACKGROUND_PERSISTENCE_FAILED');
+      assert.equal(readDiag.operation, 'read_dedup');
+      assert.ok(!Number.isNaN(Date.parse(readDiag.occurredAt)));
+      assert.equal(JSON.stringify(readDiag).includes('SECRET_READ_BEARER_TOKEN_401'), false);
+      assert.equal(JSON.stringify(readDiag).includes('rzp_live_READ_SECRET_999'), false);
+      assert.equal(JSON.stringify(readDiag).includes(bodyText), false);
+
+      // 2. Storage write failure during background record persistence
+      failMode = 'persist_record';
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_sanitize_persist_23',
+            notification: { title: 'Refund', body: bodyText },
+            data: { eventId: 'evt_sanitize_persist_23', bookingId: 'bk_23b' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError &&
+          err.code === 'BACKGROUND_PERSISTENCE_FAILED' &&
+          err.operation === 'persist_record' &&
+          !err.message.includes('SECRET_WRITE_BEARER_TOKEN_402'),
+      );
+      const persistDiag = mobileNotificationService.getLastBackgroundError();
+      assert.ok(persistDiag);
+      assert.equal(persistDiag.code, 'BACKGROUND_PERSISTENCE_FAILED');
+      assert.equal(persistDiag.operation, 'persist_record');
+      assert.equal(JSON.stringify(persistDiag).includes('SECRET_WRITE_BEARER_TOKEN_402'), false);
+      assert.equal(JSON.stringify(persistDiag).includes('rzp_live_WRITE_SECRET_888'), false);
+      assert.equal(JSON.stringify(persistDiag).includes(bodyText), false);
+
+      // 3. Storage write failure during dedup key persistence
+      failMode = 'write_dedup';
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_sanitize_dedup_23',
+            notification: { title: 'Refund', body: bodyText },
+            data: { eventId: 'evt_sanitize_dedup_23', bookingId: 'bk_23c' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError &&
+          err.code === 'BACKGROUND_PERSISTENCE_FAILED' &&
+          err.operation === 'write_dedup' &&
+          !err.message.includes('SECRET_DEDUP_BEARER_TOKEN_403'),
+      );
+      const dedupDiag = mobileNotificationService.getLastBackgroundError();
+      assert.ok(dedupDiag);
+      assert.equal(dedupDiag.code, 'BACKGROUND_PERSISTENCE_FAILED');
+      assert.equal(dedupDiag.operation, 'write_dedup');
+      assert.equal(JSON.stringify(dedupDiag).includes('SECRET_DEDUP_BEARER_TOKEN_403'), false);
+      assert.equal(JSON.stringify(dedupDiag).includes('rzp_live_DEDUP_SECRET_777'), false);
+      assert.equal(JSON.stringify(dedupDiag).includes(bodyText), false);
+
+      // 4. Handler callback failure containing secrets
+      failMode = 'none';
+      failHandler = true;
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_sanitize_handler_23',
+            notification: { title: 'Refund', body: bodyText },
+            data: { eventId: 'evt_sanitize_handler_23', bookingId: 'bk_23d' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError &&
+          err.code === 'BACKGROUND_HANDLER_FAILED' &&
+          err.operation === 'handler_callback' &&
+          !err.message.includes('SECRET_HANDLER_TOKEN_404'),
+      );
+      const handlerDiag = mobileNotificationService.getLastBackgroundError();
+      assert.ok(handlerDiag);
+      assert.equal(handlerDiag.code, 'BACKGROUND_HANDLER_FAILED');
+      assert.equal(handlerDiag.operation, 'handler_callback');
+      assert.equal(JSON.stringify(handlerDiag).includes('SECRET_HANDLER_TOKEN_404'), false);
+      assert.equal(JSON.stringify(handlerDiag).includes('rzp_live_HANDLER_SECRET_666'), false);
+      assert.equal(JSON.stringify(handlerDiag).includes(bodyText), false);
+
+      // Verify none of the secrets or body texts leaked into console.warn
+      const joinedLogs = warnings.join('\n');
+      for (const sensitive of [
+        'SECRET_READ_BEARER_TOKEN_401',
+        'rzp_live_READ_SECRET_999',
+        'SECRET_WRITE_BEARER_TOKEN_402',
+        'rzp_live_WRITE_SECRET_888',
+        'SECRET_DEDUP_BEARER_TOKEN_403',
+        'rzp_live_DEDUP_SECRET_777',
+        'SECRET_HANDLER_TOKEN_404',
+        'rzp_live_HANDLER_SECRET_666',
+        bodyText,
+      ]) {
+        assert.equal(joinedLogs.includes(sensitive), false, `Expected console.warn not to include ${sensitive}`);
+      }
+
+      // 5. Recovery succeeds once storage and handler become available
+      failHandler = false;
+      const recovery = await mobileNotificationService.retryFailedBackgroundNotifications();
+      assert.equal(recovery.attempted, 4);
+      assert.equal(recovery.recovered, 4);
+      assert.equal(recovery.remaining, 0);
+      assert.equal(mobileNotificationService.getLastBackgroundError(), null);
+    } finally {
+      console.warn = origWarn;
+      (secureStorage as unknown as { getItemAsync: (k: string) => Promise<string | null> }).getItemAsync =
+        origGet;
       (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
         origSet;
       detach();

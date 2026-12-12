@@ -163,13 +163,35 @@ export type BackgroundPushErrorCode =
   | 'BACKGROUND_PERSISTENCE_FAILED'
   | 'BACKGROUND_HANDLER_FAILED';
 
+export type BackgroundPushFailureOperation =
+  | 'validate_payload'
+  | 'read_dedup'
+  | 'write_dedup'
+  | 'persist_record'
+  | 'handler_callback'
+  | 'recovery';
+
+const SAFE_BACKGROUND_ERROR_MESSAGES: Record<BackgroundPushErrorCode, string> = {
+  MALFORMED_PUSH_PAYLOAD: 'Background push payload rejected due to invalid structure',
+  BACKGROUND_PERSISTENCE_FAILED:
+    'Background push persistence failed; notification queued for session recovery',
+  BACKGROUND_HANDLER_FAILED:
+    'Background push handler callback failed; notification queued for session recovery',
+};
+
 export class BackgroundPushError extends Error {
   public readonly code: BackgroundPushErrorCode;
+  public readonly operation?: BackgroundPushFailureOperation;
 
-  constructor(code: BackgroundPushErrorCode, message: string) {
+  constructor(
+    code: BackgroundPushErrorCode,
+    message: string = SAFE_BACKGROUND_ERROR_MESSAGES[code],
+    operation?: BackgroundPushFailureOperation,
+  ) {
     super(message);
     this.name = 'BackgroundPushError';
     this.code = code;
+    this.operation = operation;
   }
 }
 
@@ -177,6 +199,7 @@ export interface BackgroundPushFailureSummary {
   code: BackgroundPushErrorCode;
   message: string;
   occurredAt: string;
+  operation?: BackgroundPushFailureOperation;
 }
 
 export interface BackgroundRecoveryResult {
@@ -639,11 +662,10 @@ export class MobileNotificationService {
           );
         }
       }
-    } catch (err) {
+    } catch {
       storageReadable = false;
       console.warn(
-        '[NotificationService] Failed to read seen notification events from secureStorage; using volatile session deduplication without overwriting stored keys:',
-        err instanceof Error ? err.message : String(err),
+        '[NotificationService] Failed to read seen notification events from secureStorage (read_dedup); using volatile session deduplication without overwriting stored keys.',
       );
     }
 
@@ -726,7 +748,8 @@ export class MobileNotificationService {
           if (options?.requireDurableStorage && !storeState.storageReadable) {
             throw new BackgroundPushError(
               'BACKGROUND_PERSISTENCE_FAILED',
-              'BACKGROUND_PERSISTENCE_FAILED: Deduplication secureStorage is unreadable',
+              SAFE_BACKGROUND_ERROR_MESSAGES.BACKGROUND_PERSISTENCE_FAILED,
+              'read_dedup',
             );
           }
 
@@ -752,22 +775,21 @@ export class MobileNotificationService {
                 SEEN_NOTIFICATION_EVENTS_KEY,
                 JSON.stringify(updatedList),
               );
-            } catch (err) {
+            } catch {
               if (options?.requireDurableStorage) {
                 this.seenKeysCache = this.seenKeysCache
                   ? this.seenKeysCache.filter((k) => k !== dedupKey)
                   : null;
                 this.seenSetCache?.delete(dedupKey);
                 this.volatileSeenKeys.delete(dedupKey);
-                const msg = err instanceof Error ? err.message : String(err);
                 throw new BackgroundPushError(
                   'BACKGROUND_PERSISTENCE_FAILED',
-                  `BACKGROUND_PERSISTENCE_FAILED: ${msg}`,
+                  SAFE_BACKGROUND_ERROR_MESSAGES.BACKGROUND_PERSISTENCE_FAILED,
+                  'write_dedup',
                 );
               }
               console.warn(
-                '[NotificationService] Failed to persist seen notification event key; keeping in-session dedup state:',
-                err instanceof Error ? err.message : String(err),
+                '[NotificationService] Failed to persist seen notification event key (write_dedup); keeping in-session dedup state.',
               );
             }
           }
@@ -1415,6 +1437,37 @@ export class MobileNotificationService {
     ].slice(-MAX_BACKGROUND_PENDING_NOTIFICATIONS);
   }
 
+  private buildSafeBackgroundFailureSummary(
+    code: BackgroundPushErrorCode,
+    operation?: BackgroundPushFailureOperation,
+  ): BackgroundPushFailureSummary {
+    return {
+      code,
+      message: SAFE_BACKGROUND_ERROR_MESSAGES[code],
+      occurredAt: new Date().toISOString(),
+      ...(operation ? { operation } : {}),
+    };
+  }
+
+  private normalizeBackgroundError(
+    err: unknown,
+    fallbackCode: BackgroundPushErrorCode,
+    fallbackOperation?: BackgroundPushFailureOperation,
+  ): BackgroundPushError {
+    if (err instanceof BackgroundPushError) {
+      return new BackgroundPushError(
+        err.code,
+        SAFE_BACKGROUND_ERROR_MESSAGES[err.code],
+        err.operation ?? fallbackOperation,
+      );
+    }
+    return new BackgroundPushError(
+      fallbackCode,
+      SAFE_BACKGROUND_ERROR_MESSAGES[fallbackCode],
+      fallbackOperation,
+    );
+  }
+
   private async persistAndNotifyBackgroundPayload(
     payload: IncomingPushNotificationPayload,
   ): Promise<PushIngestionResult> {
@@ -1424,18 +1477,20 @@ export class MobileNotificationService {
         try {
           await this.persistBackgroundNotificationRecord(accepted);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          throw err instanceof BackgroundPushError
-            ? err
-            : new BackgroundPushError('BACKGROUND_PERSISTENCE_FAILED', msg);
+          throw this.normalizeBackgroundError(
+            err,
+            'BACKGROUND_PERSISTENCE_FAILED',
+            'persist_record',
+          );
         }
         try {
           await this.lifecycleHandlers.onBackgroundNotification?.(accepted);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          throw err instanceof BackgroundPushError
-            ? err
-            : new BackgroundPushError('BACKGROUND_HANDLER_FAILED', msg);
+          throw this.normalizeBackgroundError(
+            err,
+            'BACKGROUND_HANDLER_FAILED',
+            'handler_callback',
+          );
         }
       },
       { requireDurableStorage: true },
@@ -1467,13 +1522,15 @@ export class MobileNotificationService {
           );
         } catch (err) {
           entry.attempts += 1;
-          const code: BackgroundPushErrorCode =
-            err instanceof BackgroundPushError ? err.code : 'BACKGROUND_PERSISTENCE_FAILED';
-          this.lastBackgroundError = {
-            code,
-            message: err instanceof Error ? err.message : String(err),
-            occurredAt: new Date().toISOString(),
-          };
+          const safeErr = this.normalizeBackgroundError(
+            err,
+            'BACKGROUND_PERSISTENCE_FAILED',
+            'recovery',
+          );
+          this.lastBackgroundError = this.buildSafeBackgroundFailureSummary(
+            safeErr.code,
+            safeErr.operation ?? 'recovery',
+          );
         }
       }
 
@@ -1502,27 +1559,25 @@ export class MobileNotificationService {
     try {
       await this.persistAndNotifyBackgroundPayload(payload);
     } catch (err) {
-      const code: BackgroundPushErrorCode =
-        err instanceof BackgroundPushError ? err.code : 'BACKGROUND_PERSISTENCE_FAILED';
-      const safeReason = err instanceof Error ? err.message : String(err);
+      const safeErr = this.normalizeBackgroundError(
+        err,
+        'BACKGROUND_PERSISTENCE_FAILED',
+        'persist_record',
+      );
 
-      this.lastBackgroundError = {
-        code,
-        message: safeReason,
-        occurredAt: new Date().toISOString(),
-      };
+      this.lastBackgroundError = this.buildSafeBackgroundFailureSummary(
+        safeErr.code,
+        safeErr.operation,
+      );
 
-      if (code !== 'MALFORMED_PUSH_PAYLOAD') {
+      if (safeErr.code !== 'MALFORMED_PUSH_PAYLOAD') {
         this.enqueueRetryableBackgroundEvent(payload);
       }
 
       console.warn(
-        `[NotificationService] Background push failed (${code}):`,
-        safeReason,
+        `[NotificationService] Background push failed (${safeErr.code}${safeErr.operation ? `:${safeErr.operation}` : ''}): ${safeErr.message}`,
       );
-      throw err instanceof BackgroundPushError
-        ? err
-        : new BackgroundPushError(code, safeReason);
+      throw safeErr;
     }
   }
 
@@ -1593,19 +1648,18 @@ export class MobileNotificationService {
       try {
         payload = this.validateAndNormalizeBackgroundRemoteMessage(remoteMessage);
       } catch (err) {
-        const bgErr =
-          err instanceof BackgroundPushError
-            ? err
-            : new BackgroundPushError(
-                'MALFORMED_PUSH_PAYLOAD',
-                err instanceof Error ? err.message : String(err),
-              );
-        this.lastBackgroundError = {
-          code: bgErr.code,
-          message: bgErr.message,
-          occurredAt: new Date().toISOString(),
-        };
-        console.warn(`[NotificationService] Rejected malformed background push (${bgErr.code})`);
+        const bgErr = this.normalizeBackgroundError(
+          err,
+          'MALFORMED_PUSH_PAYLOAD',
+          'validate_payload',
+        );
+        this.lastBackgroundError = this.buildSafeBackgroundFailureSummary(
+          bgErr.code,
+          bgErr.operation,
+        );
+        console.warn(
+          `[NotificationService] Rejected malformed background push (${bgErr.code}:${bgErr.operation ?? 'validate_payload'}): ${bgErr.message}`,
+        );
         throw bgErr;
       }
       await this.handleBackgroundEvent(payload);
