@@ -7,6 +7,7 @@ import test, { describe, beforeEach, afterEach } from 'node:test';
 import { api } from '../services/api';
 import { authService } from '../services/auth.service';
 import {
+  BackgroundPushError,
   IFirebaseMessagingInstance,
   INativeNotificationsModule,
   MobileNotificationService,
@@ -1385,16 +1386,28 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
       };
 
     try {
-      await bgHandlerHolder.cb({
-        messageId: 'fcm_msg_bg_retry_17',
-        notification: { title: 'Refund', body: 'Retrying' },
-        data: { eventId: 'evt_bg_retry_17', bookingId: 'bk_17' },
-      });
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_msg_bg_retry_17',
+            notification: { title: 'Refund', body: 'Retrying' },
+            data: { eventId: 'evt_bg_retry_17', bookingId: 'bk_17' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError &&
+          err.code === 'BACKGROUND_PERSISTENCE_FAILED' &&
+          err.message.includes('Encrypted storage temporarily locked'),
+      );
 
       assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
+      assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 1);
 
-      // Restore storage and retry same eventId — must not have been marked seen during failed persistence
+      // Restore storage and recover queued event, then confirm subsequent redelivery deduplicates
       failWrites = false;
+      const recovery = await mobileNotificationService.retryFailedBackgroundNotifications();
+      assert.deepEqual(recovery, { attempted: 1, recovered: 1, remaining: 0 });
+      assert.equal(mobileNotificationService.getLastBackgroundError(), null);
+
       await bgHandlerHolder.cb({
         messageId: 'fcm_msg_bg_retry_17',
         notification: { title: 'Refund', body: 'Retrying' },
@@ -1509,5 +1522,270 @@ describe('Mobile Push Notifications & Deep-Link Suite', () => {
     assert.equal(await mobileNotificationService.requestPermission(), true);
     assert.equal(await mobileNotificationService.registerDeviceWithBackend(), 'dev_android_18');
     assert.equal(fetchCalled, 2);
+  });
+
+  test('19. Background push rejects on secureStorage read failures and recovers automatically on UI lifecycle mount', async () => {
+    const bgHandlerHolder: { cb: ((msg: unknown) => Promise<void>) | null } = { cb: null };
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'fcm_read_fail_19',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb as (msg: unknown) => Promise<void>;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    const origGet = secureStorage.getItemAsync.bind(secureStorage);
+    let failReadKey: string | null = 'kt_mobile_seen_notification_events';
+    (secureStorage as unknown as { getItemAsync: (k: string) => Promise<string | null> }).getItemAsync =
+      async (k: string) => {
+        if (failReadKey && k === failReadKey) {
+          throw new Error(`Keystore read denied for ${k}`);
+        }
+        return origGet(k);
+      };
+
+    try {
+      // 1. Read failure on dedup key storage must fail closed without acknowledging or persisting
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_read_19a',
+            notification: { title: 'Refund', body: 'Read failure A' },
+            data: { eventId: 'evt_read_fail_19a', bookingId: 'bk_19a' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError && err.code === 'BACKGROUND_PERSISTENCE_FAILED',
+      );
+      assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 1);
+      assert.equal(mobileNotificationService.getLastBackgroundError()?.code, 'BACKGROUND_PERSISTENCE_FAILED');
+
+      // 2. Read failure on pending background queue must fail closed
+      failReadKey = 'kt_mobile_pending_background_notifications';
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_read_19b',
+            notification: { title: 'Refund', body: 'Read failure B' },
+            data: { eventId: 'evt_read_fail_19b', bookingId: 'bk_19b' },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError && err.code === 'BACKGROUND_PERSISTENCE_FAILED',
+      );
+      assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 2);
+
+      // Unlock storage; attaching lifecycle triggers in-process recovery without manual navigation
+      failReadKey = null;
+      assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
+      const detach = mobileNotificationService.attachPushLifecycle({});
+      await new Promise((r) => setTimeout(r, 30));
+
+      const recovered = await mobileNotificationService.getPendingBackgroundNotifications();
+      assert.equal(recovered.length, 2);
+      assert.deepEqual(
+        recovered.map((r) => r.eventId),
+        ['evt:evt_read_fail_19a', 'evt:evt_read_fail_19b'],
+      );
+      assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 0);
+      assert.equal(mobileNotificationService.getLastBackgroundError(), null);
+      detach();
+    } finally {
+      (secureStorage as unknown as { getItemAsync: (k: string) => Promise<string | null> }).getItemAsync =
+        origGet;
+    }
+  });
+
+  test('20. Repeated background write failure deduplicates recovery buffer and retains entry while outage persists', async () => {
+    const bgHandlerHolder: { cb: ((msg: unknown) => Promise<void>) | null } = { cb: null };
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'fcm_write_fail_20',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb as (msg: unknown) => Promise<void>;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    const origSet = secureStorage.setItemAsync.bind(secureStorage);
+    let failWrites = true;
+    (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+      async (k: string, v: string) => {
+        if (failWrites && k === 'kt_mobile_pending_background_notifications') {
+          throw new Error('DISK_IO_UNAVAILABLE');
+        }
+        return origSet(k, v);
+      };
+
+    try {
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(
+          () =>
+            bgHandlerHolder.cb!({
+              messageId: `fcm_write_20_${i}`,
+              notification: { title: 'Refund', body: 'Write failure' },
+              data: { eventId: 'evt_write_fail_20', bookingId: 'bk_20' },
+            }),
+          (err: unknown) =>
+            err instanceof BackgroundPushError && err.code === 'BACKGROUND_PERSISTENCE_FAILED',
+        );
+      }
+
+      // Repeated failure for identical eventId does not duplicate recovery queue
+      assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 1);
+      assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
+
+      // Recovery attempt while outage still persists leaves item queued safely
+      const stillBroken = await mobileNotificationService.retryFailedBackgroundNotifications();
+      assert.deepEqual(stillBroken, { attempted: 1, recovered: 0, remaining: 1 });
+      assert.equal(mobileNotificationService.getLastBackgroundError()?.code, 'BACKGROUND_PERSISTENCE_FAILED');
+
+      // Storage recovers -> recovery persists once and clears queue
+      failWrites = false;
+      const recovered = await mobileNotificationService.retryFailedBackgroundNotifications();
+      assert.deepEqual(recovered, { attempted: 1, recovered: 1, remaining: 0 });
+      assert.equal((await mobileNotificationService.getPendingBackgroundNotifications()).length, 1);
+    } finally {
+      (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+        origSet;
+    }
+  });
+
+  test('21. Concurrent background push deliveries preserve distinct events atomically and suppress duplicates', async () => {
+    const bgHandlerHolder: { cb: ((msg: unknown) => Promise<void>) | null } = { cb: null };
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'fcm_concurrent_21',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb as (msg: unknown) => Promise<void>;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    await Promise.all([
+      bgHandlerHolder.cb({
+        messageId: 'fcm_c1',
+        notification: { title: 'Refund 1', body: 'Event 1' },
+        data: { eventId: 'evt_conc_1', bookingId: 'bk_c1' },
+      }),
+      bgHandlerHolder.cb({
+        messageId: 'fcm_c2',
+        notification: { title: 'Refund 2', body: 'Event 2' },
+        data: { eventId: 'evt_conc_2', bookingId: 'bk_c2' },
+      }),
+      bgHandlerHolder.cb({
+        messageId: 'fcm_c1_dup',
+        notification: { title: 'Refund 1 dup', body: 'Event 1 dup' },
+        data: { eventId: 'evt_conc_1', bookingId: 'bk_c1' },
+      }),
+      bgHandlerHolder.cb({
+        messageId: 'fcm_c3',
+        notification: { title: 'Refund 3', body: 'Event 3' },
+        data: { eventId: 'evt_conc_3', bookingId: 'bk_c3' },
+      }),
+      bgHandlerHolder.cb({
+        notification: { title: 'Unkeyed Promo', body: 'Still persisted serially' },
+      }),
+    ]);
+
+    const persisted = await mobileNotificationService.getPendingBackgroundNotifications();
+    assert.equal(persisted.length, 4);
+    assert.deepEqual(
+      new Set(persisted.map((p) => p.eventId)),
+      new Set(['evt:evt_conc_1', 'evt:evt_conc_2', 'evt:evt_conc_3', null]),
+    );
+  });
+
+  test('22. Malformed background payloads fail deliberately without recovery queuing and logs never leak secrets', async () => {
+    const bgHandlerHolder: { cb: ((msg: unknown) => Promise<void>) | null } = { cb: null };
+    let bgCallbackCalls = 0;
+
+    mobileNotificationService.setFirebaseMessagingForTesting(() => ({
+      requestPermission: async () => 1,
+      getToken: async () => 'fcm_malformed_22',
+      setBackgroundMessageHandler: (cb) => {
+        bgHandlerHolder.cb = cb as (msg: unknown) => Promise<void>;
+      },
+    }));
+
+    assert.equal(mobileNotificationService.registerBackgroundMessageHandler(), true);
+    assert.ok(bgHandlerHolder.cb);
+
+    const detach = mobileNotificationService.attachPushLifecycle({
+      onBackgroundNotification: () => {
+        bgCallbackCalls++;
+      },
+    });
+
+    const malformedInputs: unknown[] = [
+      null,
+      undefined,
+      'invalid-string',
+      [],
+      {},
+      { data: 'not-an-object' },
+      { data: ['invalid-array'] },
+      { notification: 'not-an-object' },
+    ];
+
+    for (const badPayload of malformedInputs) {
+      await assert.rejects(
+        () => bgHandlerHolder.cb!(badPayload),
+        (err: unknown) =>
+          err instanceof BackgroundPushError && err.code === 'MALFORMED_PUSH_PAYLOAD',
+      );
+    }
+
+    assert.equal(bgCallbackCalls, 0);
+    assert.equal(mobileNotificationService.getPendingBackgroundRecoveryCount(), 0);
+    assert.deepEqual(await mobileNotificationService.getPendingBackgroundNotifications(), []);
+
+    // Verify failure warnings omit notification payload contents, tokens, or secrets
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((a) => String(a)).join(' '));
+    };
+    const origSet = secureStorage.setItemAsync.bind(secureStorage);
+    (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+      async (k: string, v: string) => {
+        if (k === 'kt_mobile_pending_background_notifications') {
+          throw new Error('STORAGE_LOCKED');
+        }
+        return origSet(k, v);
+      };
+
+    try {
+      await assert.rejects(
+        () =>
+          bgHandlerHolder.cb!({
+            messageId: 'fcm_secret_check_22',
+            notification: { title: 'SecretTitle', body: 'PRIVATE_BODY_TEXT_9911' },
+            data: {
+              eventId: 'evt_secret_22',
+              accessToken: 'SUPER_SECRET_BEARER_TOKEN_XYZ',
+              razorpaySecret: 'rzp_live_SECRET_123',
+            },
+          }),
+        (err: unknown) =>
+          err instanceof BackgroundPushError && err.code === 'BACKGROUND_PERSISTENCE_FAILED',
+      );
+
+      const joinedLogs = warnings.join('\n');
+      assert.equal(joinedLogs.includes('SUPER_SECRET_BEARER_TOKEN_XYZ'), false);
+      assert.equal(joinedLogs.includes('rzp_live_SECRET_123'), false);
+      assert.equal(joinedLogs.includes('PRIVATE_BODY_TEXT_9911'), false);
+      assert.equal(joinedLogs.includes('SecretTitle'), false);
+    } finally {
+      console.warn = origWarn;
+      (secureStorage as unknown as { setItemAsync: (k: string, v: string) => Promise<void> }).setItemAsync =
+        origSet;
+      detach();
+    }
   });
 });
